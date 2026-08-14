@@ -1,15 +1,54 @@
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
+import { cors } from 'hono/cors'
+import { logger } from 'hono/logger'
+
+import { config } from './config.js'
+import { errorHandler } from './middleware/error.js'
+import { assignmentRoutes } from './routes/assignments.js'
+import { authRoutes } from './routes/auth.js'
+import { classRoutes } from './routes/classes.js'
+import { contestRoutes } from './routes/contests.js'
+import { courseRoutes } from './routes/courses.js'
+import { problemRoutes } from './routes/problems.js'
+import { settingRoutes } from './routes/settings.js'
+import { statsRoutes } from './routes/stats.js'
+import { submissionRoutes } from './routes/submissions.js'
+import { userRoutes } from './routes/users.js'
 
 const app = new Hono()
 
-app.get('/', (c) => {
-  return c.text('Hello Hono!')
-})
+app.use('*', logger())
+app.use(
+  '/api/*',
+  cors({
+    origin: ['http://localhost:9009', 'http://127.0.0.1:9009'],
+    credentials: true
+  })
+)
 
-serve({
-  fetch: app.fetch,
-  port: 3000
-}, (info) => {
-  console.log(`Server is running on http://localhost:${info.port}`)
-})
+app.get('/', (c) => c.text('HiCodi ITP API'))
+
+app.route('/api/auth', authRoutes)
+app.route('/api/users', userRoutes)
+app.route('/api/problems', problemRoutes)
+app.route('/api/submissions', submissionRoutes)
+app.route('/api/courses', courseRoutes)
+app.route('/api/assignments', assignmentRoutes)
+app.route('/api/contests', contestRoutes)
+app.route('/api/classes', classRoutes)
+app.route('/api/stats', statsRoutes)
+app.route('/api/settings', settingRoutes)
+
+app.notFound((c) => c.json({ code: 404, message: '接口不存在' }, 404))
+app.onError(errorHandler)
+
+serve(
+  {
+    fetch: app.fetch,
+    port: config.port
+  },
+  (info) => {
+    console.log(`Server is running on http://localhost:${info.port}`)
+  }
+)
