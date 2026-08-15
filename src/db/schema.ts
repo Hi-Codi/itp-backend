@@ -91,7 +91,7 @@ export const problems = pgTable(
     sampleInput: text('sample_input').notNull().default(''),
     sampleOutput: text('sample_output').notNull().default(''),
     hint: text('hint').notNull().default(''),
-    difficulty: varchar('difficulty', { length: 20 }).notNull().default('easy'),
+    difficulty: integer('difficulty').notNull().default(1),
     tags: text('tags').array().notNull().default([]),
     timeLimit: integer('time_limit').notNull().default(1000),
     memoryLimit: integer('memory_limit').notNull().default(256),
@@ -99,7 +99,8 @@ export const problems = pgTable(
     status: varchar('status', { length: 20 }).notNull().default('pending'),
     createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    deletedAt: timestamp('deleted_at', { withTimezone: true })
   },
   (t) => [index('problems_title_idx').on(t.title), index('problems_status_idx').on(t.status)]
 )
@@ -168,6 +169,28 @@ export const favorites = pgTable(
   (t) => [uniqueIndex('favorites_user_problem_kind_idx').on(t.userId, t.problemId, t.kind)]
 )
 
+// 操作日志（审计）
+export const auditLogs = pgTable('audit_logs', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').references(() => users.id, { onDelete: 'set null' }),
+  username: varchar('username', { length: 100 }).notNull().default(''),
+  action: varchar('action', { length: 100 }).notNull().default(''),
+  detail: text('detail').notNull().default(''),
+  ip: varchar('ip', { length: 64 }).notNull().default(''),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+})
+
+// 预定义题目标签（管理端 CRUD，题目编辑时从预定义标签选择）
+export const problemTags = pgTable(
+  'problem_tags',
+  {
+    id: serial('id').primaryKey(),
+    name: varchar('name', { length: 50 }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [uniqueIndex('problem_tags_name_idx').on(t.name)]
+)
+
 // 站内通知
 export const notifications = pgTable(
   'notifications',
@@ -184,6 +207,16 @@ export const notifications = pgTable(
   },
   (t) => [index('notifications_user_read_idx').on(t.userId, t.read)]
 )
+
+// 题组模板（教师将多题组合保存，建作业/比赛时一键套用）
+export const problemTemplates = pgTable('problem_templates', {
+  id: serial('id').primaryKey(),
+  name: varchar('name', { length: 100 }).notNull(),
+  description: text('description').notNull().default(''),
+  problemIds: jsonb('problem_ids').$type<number[]>().notNull().default([]),
+  createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+})
 
 // ==================== 教学 ====================
 
@@ -418,7 +451,8 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   createdContests: many(contests),
   favorites: many(favorites),
   notifications: many(notifications),
-  lessonProgress: many(lessonProgress)
+  lessonProgress: many(lessonProgress),
+  auditLogs: many(auditLogs)
 }))
 
 export const classesRelations = relations(classes, ({ one, many }) => ({
@@ -561,6 +595,10 @@ export const favoritesRelations = relations(favorites, ({ one }) => ({
 
 export const notificationsRelations = relations(notifications, ({ one }) => ({
   user: one(users, { fields: [notifications.userId], references: [users.id] })
+}))
+
+export const auditLogsRelations = relations(auditLogs, ({ one }) => ({
+  user: one(users, { fields: [auditLogs.userId], references: [users.id] })
 }))
 
 export const lessonProgressRelations = relations(lessonProgress, ({ one }) => ({

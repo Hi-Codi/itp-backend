@@ -2,7 +2,7 @@ import { and, asc, count, desc, eq, gte, inArray, type SQL } from 'drizzle-orm'
 import { Hono } from 'hono'
 
 import { db } from '../db/client.js'
-import { classes, classMembers, problems, submissions, users } from '../db/schema.js'
+import { auditLogs, classes, classMembers, problems, submissions, users } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
 
@@ -97,18 +97,20 @@ statsRoutes.get('/me', async (c) => {
 
   // 已通过题目的难度分布
   const solvedIds = solvedProblems.map((r) => r.problemId)
-  const difficulty = { easy: 0, medium: 0, hard: 0 }
+  const difficultyCount: Record<number, number> = {}
   if (solvedIds.length) {
     const diffRows = await db
       .select({ difficulty: problems.difficulty })
       .from(problems)
       .where(inArray(problems.id, solvedIds))
     for (const r of diffRows) {
-      if (r.difficulty === 'easy') difficulty.easy++
-      else if (r.difficulty === 'medium') difficulty.medium++
-      else difficulty.hard++
+      difficultyCount[r.difficulty] = (difficultyCount[r.difficulty] ?? 0) + 1
     }
   }
+  const difficulty = Array.from({ length: 10 }, (_, i) => ({
+    level: i + 1,
+    count: difficultyCount[i + 1] ?? 0
+  }))
 
   const totalCount = total[0]?.value ?? 0
   const acceptedCount = accepted[0]?.value ?? 0
@@ -206,6 +208,66 @@ statsRoutes.get('/student/:id', async (c) => {
   })
 })
 
+// 管理端：操作日志（审计）
+statsRoutes.get('/audit-logs', requireRole('admin'), async (c) => {
+  const list = await db
+    .select()
+    .from(auditLogs)
+    .orderBy(desc(auditLogs.id))
+    .limit(200)
+  return c.json({ code: 0, data: list })
+})
+
+// 教师端：单学生完整档案（基础信息 + 统计 + 最近提交）
+statsRoutes.get('/student/:id/archive', requireRole('teacher', 'admin'), async (c) => {
+  const studentId = Number(c.req.param('id'))
+  if (!Number.isInteger(studentId)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const role = c.get('role')
+  if (role === 'teacher' && !(await isTeacherOfStudent(c.get('userId'), studentId))) {
+    return c.json({ code: 403, message: '无权限查看该学生档案' }, 403)
+  }
+  const [stu] = await db.select().from(users).where(eq(users.id, studentId)).limit(1)
+  if (!stu) return c.json({ code: 404, message: '学生不存在' }, 404)
+
+  const total = await db
+    .select({ value: count() })
+    .from(submissions)
+    .where(eq(submissions.userId, studentId))
+  const accepted = await db
+    .select({ value: count() })
+    .from(submissions)
+    .where(and(eq(submissions.userId, studentId), eq(submissions.status, 'accepted')))
+  const solved = await db
+    .select({ problemId: submissions.problemId })
+    .from(submissions)
+    .where(and(eq(submissions.userId, studentId), eq(submissions.status, 'accepted')))
+    .groupBy(submissions.problemId)
+  const recent = await db
+    .select({
+      problemId: submissions.problemId,
+      status: submissions.status,
+      score: submissions.score,
+      submittedAt: submissions.submittedAt
+    })
+    .from(submissions)
+    .where(eq(submissions.userId, studentId))
+    .orderBy(desc(submissions.id))
+    .limit(20)
+
+  return c.json({
+    code: 0,
+    data: {
+      user: { id: stu.id, username: stu.username, name: stu.name, email: stu.email, classId: stu.classId, createdAt: stu.createdAt },
+      stats: {
+        submissions: total[0]?.value ?? 0,
+        accepted: accepted[0]?.value ?? 0,
+        solvedProblems: solved.length
+      },
+      recent
+    }
+  })
+})
+
 // 管理端：判题队列状态
 statsRoutes.get('/judge', requireRole('admin'), async (c) => {
   const pending = await db
@@ -219,6 +281,54 @@ statsRoutes.get('/judge', requireRole('admin'), async (c) => {
   return c.json({
     code: 0,
     data: { pending: pending[0]?.value ?? 0, judging: judging[0]?.value ?? 0 }
+  })
+})
+
+// 教师端：班级横向对比（本班学生数/提交/AC）
+statsRoutes.get('/classes/compare', requireRole('teacher', 'admin'), async (c) => {
+  const role = c.get('role')
+  const classesWhere = role === 'admin' ? undefined : eq(classes.teacherId, c.get('userId'))
+  const cls = await db.select().from(classes).where(classesWhere)
+  const result = []
+  for (const cl of cls) {
+    const memberRows = await db
+      .select({ studentId: classMembers.studentId })
+      .from(classMembers)
+      .where(eq(classMembers.classId, cl.id))
+    const studentIds = memberRows.map((m) => m.studentId)
+    const subs = studentIds.length
+      ? await db
+          .select({ userId: submissions.userId, status: submissions.status })
+          .from(submissions)
+          .where(inArray(submissions.userId, studentIds))
+      : []
+    const acUsers = new Set(subs.filter((s) => s.status === 'accepted').map((s) => s.userId))
+    result.push({
+      id: cl.id,
+      name: cl.name,
+      studentCount: studentIds.length,
+      submissionCount: subs.length,
+      acCount: acUsers.size
+    })
+  }
+  return c.json({ code: 0, data: result })
+})
+
+// 管理端：一键备份关键数据
+statsRoutes.get('/backup', requireRole('admin'), async (c) => {
+  const [usersAll, problemsAll, subsAll] = await Promise.all([
+    db.select().from(users).orderBy(asc(users.id)),
+    db.select().from(problems).orderBy(asc(problems.id)),
+    db.select().from(submissions).orderBy(asc(submissions.id))
+  ])
+  return c.json({
+    code: 0,
+    data: {
+      users: usersAll,
+      problems: problemsAll,
+      submissions: subsAll,
+      exportedAt: new Date().toISOString()
+    }
   })
 })
 

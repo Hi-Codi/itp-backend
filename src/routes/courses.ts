@@ -98,7 +98,7 @@ courseRoutes.get('/:id', async (c) => {
         .where(inArray(courseLessonProblems.lessonId, lessonIds))
     : []
   const problemIds = [...new Set(links.map((l) => l.problemId))]
-  const problemMap = new Map<number, { id: number; title: string; difficulty: string }>()
+  const problemMap = new Map<number, { id: number; title: string; difficulty: number }>()
   if (problemIds.length) {
     const plist = await db
       .select({
@@ -111,7 +111,7 @@ courseRoutes.get('/:id', async (c) => {
     for (const p of plist) problemMap.set(p.id, p)
   }
 
-  const lessonRows = lessons.map((l) => ({ ...l, problems: [] as { id: number; title: string; difficulty: string }[] }))
+  const lessonRows = lessons.map((l) => ({ ...l, problems: [] as { id: number; title: string; difficulty: number }[] }))
   const index = new Map(lessonRows.map((l, i) => [l.id, i]))
   for (const link of links) {
     const i = index.get(link.lessonId)

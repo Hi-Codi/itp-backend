@@ -68,3 +68,56 @@ notificationRoutes.post('/broadcast', requireRole('admin'), async (c) => {
   }
   return c.json({ code: 0, data: { sent: allUsers.length } })
 })
+
+// 管理端：公告列表（按标题+内容分组，展示接收人数）
+notificationRoutes.get('/announcements', requireRole('admin'), async (c) => {
+  const rows = await db
+    .select({
+      id: notifications.id,
+      title: notifications.title,
+      content: notifications.content,
+      createdAt: notifications.createdAt,
+    })
+    .from(notifications)
+    .where(eq(notifications.type, 'announcement'))
+    .orderBy(desc(notifications.createdAt))
+  const map = new Map<
+    string,
+    { id: number; title: string; content: string; createdAt: string; recipients: number }
+  >()
+  for (const r of rows) {
+    const key = `${r.title}\u0001${r.content}`
+    const cur = map.get(key)
+    if (cur) {
+      cur.recipients += 1
+      cur.id = Math.min(cur.id, r.id)
+    } else {
+      map.set(key, {
+        id: r.id,
+        title: r.title,
+        content: r.content,
+        createdAt: new Date(r.createdAt).toISOString(),
+        recipients: 1,
+      })
+    }
+  }
+  return c.json({ code: 0, data: [...map.values()] })
+})
+
+// 管理端：删除公告（删除该标题+内容对应的全部记录）
+notificationRoutes.delete('/announcements/:id', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const [target] = await db
+    .select()
+    .from(notifications)
+    .where(eq(notifications.id, id))
+    .limit(1)
+  if (!target) return c.json({ code: 404, message: '公告不存在' }, 404)
+  await db
+    .delete(notifications)
+    .where(
+      and(eq(notifications.title, target.title), eq(notifications.content, target.content))
+    )
+  return c.json({ code: 0, data: { ok: true } })
+})

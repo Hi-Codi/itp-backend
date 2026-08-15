@@ -6,6 +6,7 @@ import { db } from '../db/client.js'
 import { users } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
+import { writeAuditLog } from '../utils/audit.js'
 import { hashPassword } from '../utils/password.js'
 
 const createUserSchema = z.object({
@@ -96,6 +97,7 @@ userRoutes.post('/', async (c) => {
     .insert(users)
     .values({ username, passwordHash, role, name: name ?? username, email: email ?? '' })
     .returning()
+  void writeAuditLog(c.get('userId'), c.get('username') ?? '', 'user_create', `创建用户 ${username} (${role})`)
   return c.json({ code: 0, data: { id: created.id, username: created.username, role: created.role } })
 })
 

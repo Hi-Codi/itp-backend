@@ -14,6 +14,8 @@ import { courseRoutes } from './routes/courses.js'
 import { problemRoutes } from './routes/problems.js'
 import { settingRoutes } from './routes/settings.js'
 import { statsRoutes } from './routes/stats.js'
+import { tagRoutes } from './routes/tags.js'
+import { templateRoutes } from './routes/templates.js'
 import { submissionRoutes } from './routes/submissions.js'
 import { notificationRoutes } from './routes/notifications.js'
 import { uploadRoutes } from './routes/upload.js'
@@ -32,6 +34,11 @@ app.use(
 
 app.get('/', (c) => c.text('HiCodi ITP API'))
 
+// 系统健康检查
+app.get('/api/health', (c) =>
+  c.json({ code: 0, data: { ok: true, time: new Date().toISOString() } })
+)
+
 // 上传文件静态服务
 app.use('/uploads/*', serveStatic({ root: './' }))
 
@@ -40,6 +47,8 @@ app.route('/api/upload', uploadRoutes)
 app.route('/api/users', userRoutes)
 app.route('/api/problems', problemRoutes)
 app.route('/api/notifications', notificationRoutes)
+app.route('/api/tags', tagRoutes)
+app.route('/api/templates', templateRoutes)
 app.route('/api/submissions', submissionRoutes)
 app.route('/api/courses', courseRoutes)
 app.route('/api/assignments', assignmentRoutes)

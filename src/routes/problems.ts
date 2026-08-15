@@ -6,6 +6,8 @@ import {
   desc,
   eq,
   inArray,
+  isNotNull,
+  isNull,
   like,
   or,
   type SQL
@@ -17,6 +19,7 @@ import { db } from '../db/client.js'
 import { favorites, notifications, problems, submissions, testCases } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
+import { writeAuditLog } from '../utils/audit.js'
 
 const problemSchema = z.object({
   title: z.string().min(1).max(255),
@@ -26,7 +29,7 @@ const problemSchema = z.object({
   sampleInput: z.string().default(''),
   sampleOutput: z.string().default(''),
   hint: z.string().default(''),
-  difficulty: z.enum(['easy', 'medium', 'hard']).default('easy'),
+  difficulty: z.number().int().min(1).max(10).default(1),
   tags: z.array(z.string()).default([]),
   timeLimit: z.number().int().min(1).max(30000).default(1000),
   memoryLimit: z.number().int().min(1).max(1024).default(256),
@@ -71,9 +74,14 @@ problemRoutes.get('/', async (c) => {
   const userId = c.get('userId')
   const role = c.get('role')
 
-  const conditions: SQL[] = [eq(problems.status, 'approved'), eq(problems.isPublic, true)]
+  const conditions: SQL[] = [
+    eq(problems.status, 'approved'),
+    eq(problems.isPublic, true),
+    isNull(problems.deletedAt)
+  ]
   if (keyword) conditions.push(like(problems.title, `%${keyword}%`))
-  if (difficulty) conditions.push(eq(problems.difficulty, difficulty))
+  const diffNum = Number(difficulty)
+  if (difficulty && Number.isInteger(diffNum)) conditions.push(eq(problems.difficulty, diffNum))
   if (tag) conditions.push(arrayContains(problems.tags, [tag]))
 
   // 收藏/错题筛选（当前用户）
@@ -153,9 +161,61 @@ problemRoutes.get('/reviews', requireRole('admin'), async (c) => {
   const list = await db
     .select(PUBLIC_PROBLEM_FIELDS)
     .from(problems)
-    .where(eq(problems.status, status))
+    .where(and(eq(problems.status, status), isNull(problems.deletedAt)))
     .orderBy(desc(problems.id))
   return c.json({ code: 0, data: list })
+})
+
+// ---- 管理端：回收站（软删除题目）----
+problemRoutes.get('/recycle', requireRole('admin'), async (c) => {
+  const keyword = c.req.query('keyword')
+  const conditions: SQL[] = [isNotNull(problems.deletedAt)]
+  if (keyword) conditions.push(like(problems.title, `%${keyword}%`))
+  const list = await db
+    .select({
+      id: problems.id,
+      title: problems.title,
+      difficulty: problems.difficulty,
+      status: problems.status,
+      createdBy: problems.createdBy,
+      createdAt: problems.createdAt,
+      deletedAt: problems.deletedAt
+    })
+    .from(problems)
+    .where(and(...conditions))
+    .orderBy(desc(problems.deletedAt))
+  return c.json({ code: 0, data: list })
+})
+
+// ---- 管理端：恢复软删除题目 ----
+problemRoutes.post('/:id/restore', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const [updated] = await db
+    .update(problems)
+    .set({ deletedAt: null, updatedAt: new Date() })
+    .where(eq(problems.id, id))
+    .returning()
+  if (!updated) return c.json({ code: 404, message: '题目不存在' }, 404)
+  const ip = c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? ''
+  void writeAuditLog(c.get('userId'), c.get('username'), 'problem_restore', `恢复题目「${updated.title}」`, ip)
+  return c.json({ code: 0, data: updated })
+})
+
+// ---- 管理端：永久删除题目 ----
+problemRoutes.delete('/:id/permanent', requireRole('admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const [existing] = await db
+    .select()
+    .from(problems)
+    .where(eq(problems.id, id))
+    .limit(1)
+  if (!existing) return c.json({ code: 404, message: '题目不存在' }, 404)
+  await db.delete(problems).where(eq(problems.id, id)) // 测试数据/提交记录级联删除
+  const ip = c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? ''
+  void writeAuditLog(c.get('userId'), c.get('username'), 'problem_delete', `永久删除题目「${existing.title}」`, ip)
+  return c.json({ code: 0, data: { id } })
 })
 
 // ---- 教师端：我的题目 ----
@@ -163,7 +223,9 @@ problemRoutes.get('/my', requireRole('teacher', 'admin'), async (c) => {
   const userId = c.get('userId')
   const role = c.get('role')
   const conditions: SQL[] =
-    role === 'admin' ? [] : [eq(problems.createdBy, userId)]
+    role === 'admin'
+      ? [isNull(problems.deletedAt)]
+      : [eq(problems.createdBy, userId), isNull(problems.deletedAt)]
   const where = conditions.length ? and(...conditions) : undefined
 
   const list = await db
@@ -187,7 +249,11 @@ problemRoutes.get('/my', requireRole('teacher', 'admin'), async (c) => {
 problemRoutes.get('/:id/manage', requireRole('teacher', 'admin'), async (c) => {
   const id = Number(c.req.param('id'))
   if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
-  const [problem] = await db.select().from(problems).where(eq(problems.id, id)).limit(1)
+  const [problem] = await db
+    .select()
+    .from(problems)
+    .where(and(eq(problems.id, id), isNull(problems.deletedAt)))
+    .limit(1)
   if (!problem) return c.json({ code: 404, message: '题目不存在' }, 404)
   if (c.get('role') !== 'admin' && problem.createdBy !== c.get('userId')) {
     return c.json({ code: 403, message: '无权限操作该题目' }, 403)
@@ -208,7 +274,14 @@ problemRoutes.get('/:id', async (c) => {
   const [problem] = await db
     .select()
     .from(problems)
-    .where(and(eq(problems.id, id), eq(problems.status, 'approved'), eq(problems.isPublic, true)))
+    .where(
+      and(
+        eq(problems.id, id),
+        eq(problems.status, 'approved'),
+        eq(problems.isPublic, true),
+        isNull(problems.deletedAt)
+      )
+    )
     .limit(1)
   if (!problem) return c.json({ code: 404, message: '题目不存在或未公开' }, 404)
 
@@ -299,13 +372,66 @@ problemRoutes.delete('/:id', requireRole('teacher', 'admin'), async (c) => {
   const id = Number(c.req.param('id'))
   if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
 
-  const [existing] = await db.select().from(problems).where(eq(problems.id, id)).limit(1)
+  const [existing] = await db
+    .select()
+    .from(problems)
+    .where(and(eq(problems.id, id), isNull(problems.deletedAt)))
+    .limit(1)
   if (!existing) return c.json({ code: 404, message: '题目不存在' }, 404)
   if (c.get('role') !== 'admin' && existing.createdBy !== c.get('userId')) {
     return c.json({ code: 403, message: '无权限操作该题目' }, 403)
   }
-  await db.delete(problems).where(eq(problems.id, id))
+  await db.update(problems).set({ deletedAt: new Date() }).where(eq(problems.id, id))
+  const ip = c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? ''
+  void writeAuditLog(c.get('userId'), c.get('username'), 'problem_delete', `删除题目「${existing.title}」`, ip)
   return c.json({ code: 0, data: { id } })
+})
+
+// ---- 教师端：克隆题目（复制题目 + 测试数据）----
+problemRoutes.post('/:id/clone', requireRole('teacher', 'admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const [source] = await db
+    .select()
+    .from(problems)
+    .where(and(eq(problems.id, id), isNull(problems.deletedAt)))
+    .limit(1)
+  if (!source) return c.json({ code: 404, message: '题目不存在' }, 404)
+  const [created] = await db
+    .insert(problems)
+    .values({
+      title: `${source.title} (副本)`,
+      description: source.description,
+      inputDesc: source.inputDesc,
+      outputDesc: source.outputDesc,
+      sampleInput: source.sampleInput,
+      sampleOutput: source.sampleOutput,
+      hint: source.hint,
+      difficulty: source.difficulty,
+      tags: source.tags,
+      timeLimit: source.timeLimit,
+      memoryLimit: source.memoryLimit,
+      isPublic: false,
+      status: 'draft',
+      createdBy: c.get('userId')
+    })
+    .returning()
+  const cases = await db
+    .select()
+    .from(testCases)
+    .where(eq(testCases.problemId, id))
+  if (cases.length) {
+    await db.insert(testCases).values(
+      cases.map((tc) => ({
+        problemId: created.id,
+        input: tc.input,
+        expectedOutput: tc.expectedOutput,
+        isSample: tc.isSample,
+        sortOrder: tc.sortOrder
+      }))
+    )
+  }
+  return c.json({ code: 0, data: created })
 })
 
 // ---- 教师端：查看题目的测试数据 ----

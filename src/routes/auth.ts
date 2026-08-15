@@ -5,6 +5,7 @@ import { z } from 'zod'
 import { db } from '../db/client.js'
 import { users } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
+import { writeAuditLog } from '../utils/audit.js'
 import { hashPassword, verifyPassword } from '../utils/password.js'
 import { signToken } from '../utils/token.js'
 
@@ -25,7 +26,13 @@ const changePasswordSchema = z.object({
 
 export const authRoutes = new Hono<{ Variables: AuthVariables }>()
 
+// 登录失败锁定（内存实现）：连续 5 次失败锁定 5 分钟
+const MAX_FAILS = 5
+const LOCK_MS = 5 * 60 * 1000
+const loginFails = new Map<string, { count: number; lockedUntil: number }>()
+
 authRoutes.post('/login', async (c) => {
+  const ip = c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? ''
   const body = await c.req.json().catch(() => null)
   const parsed = loginSchema.safeParse(body)
   if (!parsed.success) {
@@ -33,15 +40,30 @@ authRoutes.post('/login', async (c) => {
   }
   const { username, password } = parsed.data
 
-  const [found] = await db.select().from(users).where(eq(users.username, username)).limit(1)
-  if (!found) {
-    return c.json({ code: 401, message: '用户名或密码错误' }, 401)
+  const rec = loginFails.get(username)
+  if (rec && rec.lockedUntil > Date.now()) {
+    const remain = Math.ceil((rec.lockedUntil - Date.now()) / 60000)
+    return c.json({ code: 429, message: `登录失败次数过多，请 ${remain} 分钟后再试` }, 429)
   }
-  const ok = await verifyPassword(password, found.passwordHash)
-  if (!ok) {
+
+  const [found] = await db.select().from(users).where(eq(users.username, username)).limit(1)
+  const ok = found && (await verifyPassword(password, found.passwordHash))
+  if (!found || !ok) {
+    const count = (rec?.count ?? 0) + 1
+    const locked = count >= MAX_FAILS
+    loginFails.set(username, {
+      count: locked ? 0 : count,
+      lockedUntil: locked ? Date.now() + LOCK_MS : 0
+    })
+    void writeAuditLog(found?.id ?? null, username, 'login_fail', '登录失败', ip)
+    if (locked) {
+      return c.json({ code: 429, message: '登录失败次数过多，账号已锁定 5 分钟' }, 429)
+    }
     return c.json({ code: 401, message: '用户名或密码错误' }, 401)
   }
 
+  loginFails.delete(username)
+  void writeAuditLog(found.id, found.username, 'login', '登录成功', ip)
   const token = await signToken({ userId: found.id, username: found.username, role: found.role })
   return c.json({
     code: 0,

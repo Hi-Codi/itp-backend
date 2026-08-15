@@ -41,7 +41,7 @@ async function createProblem(
     outputDesc: string
     sampleInput: string
     sampleOutput: string
-    difficulty: 'easy' | 'medium' | 'hard'
+    difficulty: number
     tags: string[]
   },
   cases: { input: string; expectedOutput: string; isSample?: boolean }[],
@@ -118,7 +118,7 @@ async function main() {
       outputDesc: '输出一个整数，表示 a + b 的结果。',
       sampleInput: '1 2',
       sampleOutput: '3',
-      difficulty: 'easy',
+      difficulty: 3,
       tags: ['入门']
     },
     [
@@ -137,7 +137,7 @@ async function main() {
       outputDesc: '输出三个数中的最大值。',
       sampleInput: '3 1 2',
       sampleOutput: '3',
-      difficulty: 'easy',
+      difficulty: 3,
       tags: ['入门', '分支']
     },
     [
@@ -156,7 +156,7 @@ async function main() {
       outputDesc: '输出 Odd 或 Even。',
       sampleInput: '3',
       sampleOutput: 'Odd',
-      difficulty: 'easy',
+      difficulty: 3,
       tags: ['入门', '分支']
     },
     [
@@ -175,7 +175,7 @@ async function main() {
       outputDesc: '输出 1 到 n 的和。',
       sampleInput: '10',
       sampleOutput: '55',
-      difficulty: 'medium',
+      difficulty: 6,
       tags: ['循环']
     },
     [
