@@ -168,6 +168,23 @@ export const favorites = pgTable(
   (t) => [uniqueIndex('favorites_user_problem_kind_idx').on(t.userId, t.problemId, t.kind)]
 )
 
+// 站内通知
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 255 }).notNull(),
+    content: text('content').notNull().default(''),
+    type: varchar('type', { length: 50 }).notNull().default('info'),
+    read: boolean('read').notNull().default(false),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [index('notifications_user_read_idx').on(t.userId, t.read)]
+)
+
 // ==================== 教学 ====================
 
 export const courses = pgTable('courses', {
@@ -205,6 +222,22 @@ export const courseLessonProblems = pgTable(
     sortOrder: integer('sort_order').notNull().default(0)
   },
   (t) => [uniqueIndex('course_lesson_problems_lesson_problem_idx').on(t.lessonId, t.problemId)]
+)
+
+// 课时学习进度（学生标记已学完）
+export const lessonProgress = pgTable(
+  'lesson_progress',
+  {
+    id: serial('id').primaryKey(),
+    lessonId: integer('lesson_id')
+      .notNull()
+      .references(() => courseLessons.id, { onDelete: 'cascade' }),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    completedAt: timestamp('completed_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [uniqueIndex('lesson_progress_lesson_user_idx').on(t.lessonId, t.userId)]
 )
 
 export const courseEnrollments = pgTable(
@@ -383,7 +416,9 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   taughtCourses: many(courses),
   taughtAssignments: many(assignments),
   createdContests: many(contests),
-  favorites: many(favorites)
+  favorites: many(favorites),
+  notifications: many(notifications),
+  lessonProgress: many(lessonProgress)
 }))
 
 export const classesRelations = relations(classes, ({ one, many }) => ({
@@ -433,7 +468,8 @@ export const coursesRelations = relations(courses, ({ one, many }) => ({
 
 export const courseLessonsRelations = relations(courseLessons, ({ one, many }) => ({
   course: one(courses, { fields: [courseLessons.courseId], references: [courses.id] }),
-  problems: many(courseLessonProblems)
+  problems: many(courseLessonProblems),
+  progress: many(lessonProgress)
 }))
 
 export const courseLessonProblemsRelations = relations(courseLessonProblems, ({ one }) => ({
@@ -521,6 +557,18 @@ export const contestUsersRelations = relations(contestUsers, ({ one }) => ({
 export const favoritesRelations = relations(favorites, ({ one }) => ({
   user: one(users, { fields: [favorites.userId], references: [users.id] }),
   problem: one(problems, { fields: [favorites.problemId], references: [problems.id] })
+}))
+
+export const notificationsRelations = relations(notifications, ({ one }) => ({
+  user: one(users, { fields: [notifications.userId], references: [users.id] })
+}))
+
+export const lessonProgressRelations = relations(lessonProgress, ({ one }) => ({
+  lesson: one(courseLessons, {
+    fields: [lessonProgress.lessonId],
+    references: [courseLessons.id]
+  }),
+  user: one(users, { fields: [lessonProgress.userId], references: [users.id] })
 }))
 
 // ==================== 类型导出 ====================

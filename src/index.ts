@@ -15,6 +15,7 @@ import { problemRoutes } from './routes/problems.js'
 import { settingRoutes } from './routes/settings.js'
 import { statsRoutes } from './routes/stats.js'
 import { submissionRoutes } from './routes/submissions.js'
+import { notificationRoutes } from './routes/notifications.js'
 import { uploadRoutes } from './routes/upload.js'
 import { userRoutes } from './routes/users.js'
 
@@ -38,6 +39,7 @@ app.route('/api/auth', authRoutes)
 app.route('/api/upload', uploadRoutes)
 app.route('/api/users', userRoutes)
 app.route('/api/problems', problemRoutes)
+app.route('/api/notifications', notificationRoutes)
 app.route('/api/submissions', submissionRoutes)
 app.route('/api/courses', courseRoutes)
 app.route('/api/assignments', assignmentRoutes)

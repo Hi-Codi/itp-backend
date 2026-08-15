@@ -16,6 +16,18 @@ const createUserSchema = z.object({
   email: z.string().email().optional()
 })
 
+const importUsersSchema = z.object({
+  users: z.array(
+    z.object({
+      username: z.string().min(3).max(50),
+      password: z.string().min(6).max(100),
+      role: z.enum(['student', 'teacher', 'admin']),
+      name: z.string().max(100).optional(),
+      classId: z.number().int().nullable().optional()
+    })
+  )
+})
+
 const updateUserSchema = z.object({
   name: z.string().max(100).optional(),
   email: z.string().email().optional(),
@@ -85,6 +97,39 @@ userRoutes.post('/', async (c) => {
     .values({ username, passwordHash, role, name: name ?? username, email: email ?? '' })
     .returning()
   return c.json({ code: 0, data: { id: created.id, username: created.username, role: created.role } })
+})
+
+// 批量导入用户（已存在的用户名跳过）
+userRoutes.post('/import', async (c) => {
+  const body = await c.req.json().catch(() => null)
+  const parsed = importUsersSchema.safeParse(body)
+  if (!parsed.success) {
+    return c.json({ code: 400, message: '参数不合法', detail: parsed.error.flatten() }, 400)
+  }
+  let created = 0
+  let skipped = 0
+  for (const u of parsed.data.users) {
+    const existing = await db
+      .select()
+      .from(users)
+      .where(eq(users.username, u.username))
+      .limit(1)
+    if (existing.length) {
+      skipped++
+      continue
+    }
+    const passwordHash = await hashPassword(u.password)
+    await db.insert(users).values({
+      username: u.username,
+      passwordHash,
+      role: u.role,
+      name: u.name ?? u.username,
+      email: '',
+      classId: u.classId ?? null
+    })
+    created++
+  }
+  return c.json({ code: 0, data: { created, skipped } })
 })
 
 // 更新用户

@@ -1,4 +1,4 @@
-import { asc, desc, eq, inArray } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 
@@ -8,6 +8,7 @@ import {
   courseLessonProblems,
   courseLessons,
   courses,
+  lessonProgress,
   problems,
   users
 } from '../db/schema.js'
@@ -118,7 +119,27 @@ courseRoutes.get('/:id', async (c) => {
     if (i !== undefined && problem) lessonRows[i].problems.push(problem)
   }
 
-  return c.json({ code: 0, data: { ...course, lessons: lessonRows } })
+  // 学习进度：每个课时已学完人数 + 当前用户是否已学完
+  const userId = c.get('userId')
+  const progRows = lessonIds.length
+    ? await db
+        .select({ lessonId: lessonProgress.lessonId, userId: lessonProgress.userId })
+        .from(lessonProgress)
+        .where(inArray(lessonProgress.lessonId, lessonIds))
+    : []
+  const completedCountMap = new Map<number, number>()
+  const myCompleted = new Set<number>()
+  for (const p of progRows) {
+    completedCountMap.set(p.lessonId, (completedCountMap.get(p.lessonId) ?? 0) + 1)
+    if (p.userId === userId) myCompleted.add(p.lessonId)
+  }
+  const lessonRowsWithProgress = lessonRows.map((l) => ({
+    ...l,
+    completed: myCompleted.has(l.id),
+    completedCount: completedCountMap.get(l.id) ?? 0
+  }))
+
+  return c.json({ code: 0, data: { ...course, lessons: lessonRowsWithProgress } })
 })
 
 // 创建课程
@@ -213,6 +234,24 @@ courseRoutes.delete('/lessons/:lessonId', requireRole('admin'), async (c) => {
 })
 
 // 设置课时课后练习（全量替换题目）
+// 学生：标记 / 取消课时已学完
+courseRoutes.post('/lessons/:lessonId/complete', async (c) => {
+  const lessonId = Number(c.req.param('lessonId'))
+  if (!Number.isInteger(lessonId)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const userId = c.get('userId')
+  const existing = await db
+    .select()
+    .from(lessonProgress)
+    .where(and(eq(lessonProgress.lessonId, lessonId), eq(lessonProgress.userId, userId)))
+    .limit(1)
+  if (existing.length) {
+    await db.delete(lessonProgress).where(eq(lessonProgress.id, existing[0].id))
+    return c.json({ code: 0, data: { completed: false } })
+  }
+  await db.insert(lessonProgress).values({ lessonId, userId })
+  return c.json({ code: 0, data: { completed: true } })
+})
+
 courseRoutes.post('/lessons/:lessonId/problems', requireRole('admin'), async (c) => {
   const lessonId = Number(c.req.param('lessonId'))
   const body = await c.req.json().catch(() => null)

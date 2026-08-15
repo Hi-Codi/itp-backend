@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, gte, inArray } from 'drizzle-orm'
+import { and, asc, count, desc, eq, gte, inArray, type SQL } from 'drizzle-orm'
 import { Hono } from 'hono'
 
 import { db } from '../db/client.js'
@@ -113,6 +113,14 @@ statsRoutes.get('/me', async (c) => {
   const totalCount = total[0]?.value ?? 0
   const acceptedCount = accepted[0]?.value ?? 0
 
+  // 语言分布
+  const langRows = await db
+    .select({ language: submissions.language, cnt: count() })
+    .from(submissions)
+    .where(eq(submissions.userId, userId))
+    .groupBy(submissions.language)
+  const language = langRows.map((r) => ({ language: r.language, count: r.cnt }))
+
   return c.json({
     code: 0,
     data: {
@@ -121,7 +129,8 @@ statsRoutes.get('/me', async (c) => {
       solvedProblems: solvedProblems.length,
       acceptRate: totalCount ? Math.round((acceptedCount / totalCount) * 100) : 0,
       trend,
-      difficulty
+      difficulty,
+      language
     }
   })
 })
@@ -193,6 +202,94 @@ statsRoutes.get('/student/:id', async (c) => {
       submissions: total[0]?.value ?? 0,
       accepted: accepted[0]?.value ?? 0,
       solvedProblems: solvedRows.length
+    }
+  })
+})
+
+// 管理端：判题队列状态
+statsRoutes.get('/judge', requireRole('admin'), async (c) => {
+  const pending = await db
+    .select({ value: count() })
+    .from(submissions)
+    .where(eq(submissions.status, 'pending'))
+  const judging = await db
+    .select({ value: count() })
+    .from(submissions)
+    .where(eq(submissions.status, 'judging'))
+  return c.json({
+    code: 0,
+    data: { pending: pending[0]?.value ?? 0, judging: judging[0]?.value ?? 0 }
+  })
+})
+
+// 管理端：导出全部用户（数据备份）
+statsRoutes.get('/export/users', requireRole('admin'), async (c) => {
+  const list = await db
+    .select({
+      id: users.id,
+      username: users.username,
+      name: users.name,
+      role: users.role,
+      email: users.email,
+      classId: users.classId,
+      createdAt: users.createdAt
+    })
+    .from(users)
+    .orderBy(asc(users.id))
+  return c.json({ code: 0, data: list })
+})
+
+// 管理端：导出全部题目（数据备份）
+statsRoutes.get('/export/problems', requireRole('admin'), async (c) => {
+  const list = await db.select().from(problems).orderBy(asc(problems.id))
+  return c.json({ code: 0, data: list })
+})
+
+// 教师本班学生 ID 列表
+async function getTeacherStudentIds(teacherId: number): Promise<number[]> {
+  const myClasses = await db
+    .select({ id: classes.id })
+    .from(classes)
+    .where(eq(classes.teacherId, teacherId))
+  if (!myClasses.length) return []
+  const memberRows = await db
+    .select({ studentId: classMembers.studentId })
+    .from(classMembers)
+    .where(inArray(classMembers.classId, myClasses.map((c) => c.id)))
+  return [...new Set(memberRows.map((m) => m.studentId))]
+}
+
+// 教师端：单题学情统计（本班对该题的提交/AC/错误类型分布）
+statsRoutes.get('/problem/:id', requireRole('teacher', 'admin'), async (c) => {
+  const problemId = Number(c.req.param('id'))
+  if (!Number.isInteger(problemId)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const role = c.get('role')
+  const userId = c.get('userId')
+  const studentIds = role === 'admin' ? null : await getTeacherStudentIds(userId)
+
+  const conditions: SQL[] = [eq(submissions.problemId, problemId)]
+  if (studentIds) conditions.push(inArray(submissions.userId, studentIds))
+  const subs = await db
+    .select({ userId: submissions.userId, status: submissions.status })
+    .from(submissions)
+    .where(and(...conditions))
+
+  const submitUserIds = new Set<number>()
+  const acUserIds = new Set<number>()
+  const statusCount: Record<string, number> = {}
+  for (const s of subs) {
+    submitUserIds.add(s.userId)
+    if (s.status === 'accepted') acUserIds.add(s.userId)
+    statusCount[s.status] = (statusCount[s.status] ?? 0) + 1
+  }
+
+  return c.json({
+    code: 0,
+    data: {
+      totalStudents: studentIds?.length ?? null,
+      submittedCount: submitUserIds.size,
+      acCount: acUserIds.size,
+      statusCount
     }
   })
 })

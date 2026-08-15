@@ -8,6 +8,8 @@ import {
   assignmentProblems,
   assignmentUsers,
   assignments,
+  classMembers,
+  notifications,
   problems,
   submissions,
   users
@@ -225,6 +227,24 @@ assignmentRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
   if (classIds.length || userIds.length) {
     await setAssignmentTargets(created.id, classIds, userIds)
   }
+  // 通知目标学生
+  const memberRows = classIds.length
+    ? await db
+        .select({ studentId: classMembers.studentId })
+        .from(classMembers)
+        .where(inArray(classMembers.classId, classIds))
+    : []
+  const targetIds = [...new Set([...memberRows.map((m) => m.studentId), ...userIds])]
+  if (targetIds.length) {
+    await db.insert(notifications).values(
+      targetIds.map((uid) => ({
+        userId: uid,
+        title: '新作业发布',
+        content: `「${parsed.data.title}」已发布，请及时完成`,
+        type: 'assignment'
+      }))
+    )
+  }
   return c.json({ code: 0, data: created })
 })
 
@@ -288,6 +308,100 @@ assignmentRoutes.delete('/:id', requireRole('teacher', 'admin'), async (c) => {
   }
   await db.delete(assignments).where(eq(assignments.id, id))
   return c.json({ code: 0, data: { id } })
+})
+
+// 教师端：作业完成度统计（已交/未交/平均分）
+assignmentRoutes.get('/:id/completion', requireRole('teacher', 'admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const [assignment] = await db
+    .select()
+    .from(assignments)
+    .where(eq(assignments.id, id))
+    .limit(1)
+  if (!assignment) return c.json({ code: 404, message: '作业不存在' }, 404)
+  if (c.get('role') !== 'admin' && assignment.teacherId !== c.get('userId')) {
+    return c.json({ code: 403, message: '无权限操作该作业' }, 403)
+  }
+
+  // 目标学生：分发班级成员 + 单独用户 + 旧 classId 成员
+  const classRows = await db
+    .select({ classId: assignmentClasses.classId })
+    .from(assignmentClasses)
+    .where(eq(assignmentClasses.assignmentId, id))
+  const userRows = await db
+    .select({ userId: assignmentUsers.userId })
+    .from(assignmentUsers)
+    .where(eq(assignmentUsers.assignmentId, id))
+  const classIds = classRows.map((r) => r.classId)
+  if (assignment.classId) classIds.push(assignment.classId)
+  const memberRows = classIds.length
+    ? await db
+        .select({ studentId: classMembers.studentId })
+        .from(classMembers)
+        .where(inArray(classMembers.classId, classIds))
+    : []
+  const targetIds = [
+    ...new Set([...memberRows.map((m) => m.studentId), ...userRows.map((u) => u.userId)])
+  ]
+
+  // 已提交学生得分
+  const links = await db
+    .select()
+    .from(assignmentProblems)
+    .where(eq(assignmentProblems.assignmentId, id))
+  const problemIds = links.map((l) => l.problemId)
+  const scoreMap = new Map<number, number>()
+  const submittedIds = new Set<number>()
+  if (problemIds.length) {
+    const subs = await db
+      .select({
+        userId: submissions.userId,
+        problemId: submissions.problemId,
+        score: submissions.score
+      })
+      .from(submissions)
+      .where(
+        and(eq(submissions.assignmentId, id), inArray(submissions.problemId, problemIds))
+      )
+    const perUser = new Map<number, Map<number, number>>()
+    for (const s of subs) {
+      if (!perUser.has(s.userId)) perUser.set(s.userId, new Map())
+      const pm = perUser.get(s.userId)!
+      pm.set(s.problemId, Math.max(pm.get(s.problemId) ?? 0, s.score))
+    }
+    for (const [uid, pm] of perUser) {
+      scoreMap.set(uid, [...pm.values()].reduce((a, b) => a + b, 0))
+      submittedIds.add(uid)
+    }
+  }
+
+  const targetList = targetIds.length
+    ? await db
+        .select({ id: users.id, username: users.username, name: users.name })
+        .from(users)
+        .where(inArray(users.id, targetIds))
+    : []
+  const totalScore = problemIds.length * 100
+  const submittedStudents = targetList.filter((u) => submittedIds.has(u.id))
+  const notSubmitted = targetList.filter((u) => !submittedIds.has(u.id))
+  const avgScore = submittedStudents.length
+    ? Math.round(
+        submittedStudents.reduce((a, u) => a + (scoreMap.get(u.id) ?? 0), 0) /
+          submittedStudents.length
+      )
+    : 0
+
+  return c.json({
+    code: 0,
+    data: {
+      totalStudents: targetList.length,
+      submitted: submittedStudents.map((u) => ({ ...u, score: scoreMap.get(u.id) ?? 0 })),
+      notSubmitted,
+      avgScore,
+      totalScore
+    }
+  })
 })
 
 // 教师端：学生成绩统计

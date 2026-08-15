@@ -14,7 +14,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 
 import { db } from '../db/client.js'
-import { favorites, problems, submissions, testCases } from '../db/schema.js'
+import { favorites, notifications, problems, submissions, testCases } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
 
@@ -122,7 +122,29 @@ problemRoutes.get('/', async (c) => {
     myStatus: statusMap.get(p.id) ?? 'none'
   }))
 
-  return c.json({ code: 0, data: { list: withStatus, total, page, pageSize } })
+  // 每题 AC 人数（通过率依据）
+  const acSet = new Map<number, Set<number>>()
+  if (list.length) {
+    const acRows = await db
+      .select({ problemId: submissions.problemId, userId: submissions.userId })
+      .from(submissions)
+      .where(
+        and(
+          eq(submissions.status, 'accepted'),
+          inArray(submissions.problemId, list.map((p) => p.id))
+        )
+      )
+    for (const r of acRows) {
+      if (!acSet.has(r.problemId)) acSet.set(r.problemId, new Set())
+      acSet.get(r.problemId)!.add(r.userId)
+    }
+  }
+  const withAc = withStatus.map((p) => ({
+    ...p,
+    acCount: acSet.get(p.id)?.size ?? 0
+  }))
+
+  return c.json({ code: 0, data: { list: withAc, total, page, pageSize } })
 })
 
 // ---- 管理端：待审核题目 ----
@@ -356,6 +378,15 @@ problemRoutes.post('/:id/review', requireRole('admin'), async (c) => {
     .where(eq(problems.id, id))
     .returning()
   if (!updated) return c.json({ code: 404, message: '题目不存在' }, 404)
+  // 通知题目创建者审核结果
+  if (updated.createdBy) {
+    await db.insert(notifications).values({
+      userId: updated.createdBy,
+      title: status === 'approved' ? '题目审核通过' : '题目审核未通过',
+      content: `「${updated.title}」已${status === 'approved' ? '通过' : '未通过'}审核`,
+      type: 'review'
+    })
+  }
   return c.json({ code: 0, data: updated })
 })
 

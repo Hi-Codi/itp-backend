@@ -4,6 +4,7 @@ import { z } from 'zod'
 
 import { db } from '../db/client.js'
 import {
+  classMembers,
   contestClasses,
   contestProblems,
   contestUsers,
@@ -263,6 +264,88 @@ contestRoutes.delete('/:id', requireRole('teacher', 'admin'), async (c) => {
   }
   await db.delete(contests).where(eq(contests.id, id))
   return c.json({ code: 0, data: { id } })
+})
+
+// 教师端：比赛完成度统计（已交/未交/平均分）
+contestRoutes.get('/:id/completion', requireRole('teacher', 'admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const [contest] = await db.select().from(contests).where(eq(contests.id, id)).limit(1)
+  if (!contest) return c.json({ code: 404, message: '比赛不存在' }, 404)
+  if (c.get('role') !== 'admin' && contest.createdBy !== c.get('userId')) {
+    return c.json({ code: 403, message: '无权限操作该比赛' }, 403)
+  }
+
+  const classRows = await db
+    .select({ classId: contestClasses.classId })
+    .from(contestClasses)
+    .where(eq(contestClasses.contestId, id))
+  const userRows = await db
+    .select({ userId: contestUsers.userId })
+    .from(contestUsers)
+    .where(eq(contestUsers.contestId, id))
+  const classIds = classRows.map((r) => r.classId)
+  if (contest.classId) classIds.push(contest.classId)
+  const memberRows = classIds.length
+    ? await db
+        .select({ studentId: classMembers.studentId })
+        .from(classMembers)
+        .where(inArray(classMembers.classId, classIds))
+    : []
+  const targetIds = [
+    ...new Set([...memberRows.map((m) => m.studentId), ...userRows.map((u) => u.userId)])
+  ]
+
+  const links = await db
+    .select()
+    .from(contestProblems)
+    .where(eq(contestProblems.contestId, id))
+  const problemIds = links.map((l) => l.problemId)
+  const scoreMap = new Map<number, number>()
+  const submittedIds = new Set<number>()
+  if (problemIds.length) {
+    const subs = await db
+      .select({ userId: submissions.userId, problemId: submissions.problemId, score: submissions.score })
+      .from(submissions)
+      .where(and(eq(submissions.contestId, id), inArray(submissions.problemId, problemIds)))
+    const perUser = new Map<number, Map<number, number>>()
+    for (const s of subs) {
+      if (!perUser.has(s.userId)) perUser.set(s.userId, new Map())
+      const pm = perUser.get(s.userId)!
+      pm.set(s.problemId, Math.max(pm.get(s.problemId) ?? 0, s.score))
+    }
+    for (const [uid, pm] of perUser) {
+      scoreMap.set(uid, [...pm.values()].reduce((a, b) => a + b, 0))
+      submittedIds.add(uid)
+    }
+  }
+
+  const targetList = targetIds.length
+    ? await db
+        .select({ id: users.id, username: users.username, name: users.name })
+        .from(users)
+        .where(inArray(users.id, targetIds))
+    : []
+  const totalScore = links.reduce((a, l) => a + (l.score ?? 100), 0)
+  const submittedStudents = targetList.filter((u) => submittedIds.has(u.id))
+  const notSubmitted = targetList.filter((u) => !submittedIds.has(u.id))
+  const avgScore = submittedStudents.length
+    ? Math.round(
+        submittedStudents.reduce((a, u) => a + (scoreMap.get(u.id) ?? 0), 0) /
+          submittedStudents.length
+      )
+    : 0
+
+  return c.json({
+    code: 0,
+    data: {
+      totalStudents: targetList.length,
+      submitted: submittedStudents.map((u) => ({ ...u, score: scoreMap.get(u.id) ?? 0 })),
+      notSubmitted,
+      avgScore,
+      totalScore
+    }
+  })
 })
 
 // 比赛排名
