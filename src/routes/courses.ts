@@ -1,9 +1,16 @@
-import { asc, desc, eq } from 'drizzle-orm'
+import { asc, desc, eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 
 import { db } from '../db/client.js'
-import { classCourses, courseLessons, courses, users } from '../db/schema.js'
+import {
+  classCourses,
+  courseLessonProblems,
+  courseLessons,
+  courses,
+  problems,
+  users
+} from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
 
@@ -15,7 +22,10 @@ const courseSchema = z.object({
 
 const lessonSchema = z.object({
   title: z.string().min(1).max(255),
+  summary: z.string().default(''),
   content: z.string().default(''),
+  attachmentUrl: z.string().max(500).default(''),
+  pptUrl: z.string().max(500).default(''),
   sortOrder: z.number().int().default(0)
 })
 
@@ -61,22 +71,58 @@ courseRoutes.get('/my', async (c) => {
   return c.json({ code: 0, data: list })
 })
 
-// 课程详情（含课时列表）
+// 课程详情（含课时列表，每个课时含课后练习题目）
 courseRoutes.get('/:id', async (c) => {
   const id = Number(c.req.param('id'))
   if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
   const [course] = await db.select().from(courses).where(eq(courses.id, id)).limit(1)
   if (!course) return c.json({ code: 404, message: '课程不存在' }, 404)
+
   const lessons = await db
     .select()
     .from(courseLessons)
     .where(eq(courseLessons.courseId, id))
     .orderBy(asc(courseLessons.sortOrder))
-  return c.json({ code: 0, data: { ...course, lessons } })
+
+  // 汇总查询各课时的课后练习题目
+  const lessonIds = lessons.map((l) => l.id)
+  const links = lessonIds.length
+    ? await db
+        .select({
+          lessonId: courseLessonProblems.lessonId,
+          problemId: courseLessonProblems.problemId,
+          sortOrder: courseLessonProblems.sortOrder
+        })
+        .from(courseLessonProblems)
+        .where(inArray(courseLessonProblems.lessonId, lessonIds))
+    : []
+  const problemIds = [...new Set(links.map((l) => l.problemId))]
+  const problemMap = new Map<number, { id: number; title: string; difficulty: string }>()
+  if (problemIds.length) {
+    const plist = await db
+      .select({
+        id: problems.id,
+        title: problems.title,
+        difficulty: problems.difficulty
+      })
+      .from(problems)
+      .where(inArray(problems.id, problemIds))
+    for (const p of plist) problemMap.set(p.id, p)
+  }
+
+  const lessonRows = lessons.map((l) => ({ ...l, problems: [] as { id: number; title: string; difficulty: string }[] }))
+  const index = new Map(lessonRows.map((l, i) => [l.id, i]))
+  for (const link of links) {
+    const i = index.get(link.lessonId)
+    const problem = problemMap.get(link.problemId)
+    if (i !== undefined && problem) lessonRows[i].problems.push(problem)
+  }
+
+  return c.json({ code: 0, data: { ...course, lessons: lessonRows } })
 })
 
 // 创建课程
-courseRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
+courseRoutes.post('/', requireRole('admin'), async (c) => {
   const body = await c.req.json().catch(() => null)
   const parsed = courseSchema.safeParse(body)
   if (!parsed.success) {
@@ -91,7 +137,7 @@ courseRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
 })
 
 // 更新课程
-courseRoutes.patch('/:id', requireRole('teacher', 'admin'), async (c) => {
+courseRoutes.patch('/:id', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => null)
   const parsed = courseSchema.partial().safeParse(body)
@@ -112,7 +158,7 @@ courseRoutes.patch('/:id', requireRole('teacher', 'admin'), async (c) => {
 })
 
 // 删除课程
-courseRoutes.delete('/:id', requireRole('teacher', 'admin'), async (c) => {
+courseRoutes.delete('/:id', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const [existing] = await db.select().from(courses).where(eq(courses.id, id)).limit(1)
   if (!existing) return c.json({ code: 404, message: '课程不存在' }, 404)
@@ -124,7 +170,7 @@ courseRoutes.delete('/:id', requireRole('teacher', 'admin'), async (c) => {
 })
 
 // 添加课时
-courseRoutes.post('/:id/lessons', requireRole('teacher', 'admin'), async (c) => {
+courseRoutes.post('/:id/lessons', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => null)
   const parsed = lessonSchema.safeParse(body)
@@ -139,7 +185,7 @@ courseRoutes.post('/:id/lessons', requireRole('teacher', 'admin'), async (c) => 
 })
 
 // 更新课时
-courseRoutes.patch('/lessons/:lessonId', requireRole('teacher', 'admin'), async (c) => {
+courseRoutes.patch('/lessons/:lessonId', requireRole('admin'), async (c) => {
   const lessonId = Number(c.req.param('lessonId'))
   const body = await c.req.json().catch(() => null)
   const parsed = lessonSchema.partial().safeParse(body)
@@ -156,7 +202,7 @@ courseRoutes.patch('/lessons/:lessonId', requireRole('teacher', 'admin'), async 
 })
 
 // 删除课时
-courseRoutes.delete('/lessons/:lessonId', requireRole('teacher', 'admin'), async (c) => {
+courseRoutes.delete('/lessons/:lessonId', requireRole('admin'), async (c) => {
   const lessonId = Number(c.req.param('lessonId'))
   const [deleted] = await db
     .delete(courseLessons)
@@ -164,4 +210,20 @@ courseRoutes.delete('/lessons/:lessonId', requireRole('teacher', 'admin'), async
     .returning({ id: courseLessons.id })
   if (!deleted) return c.json({ code: 404, message: '课时不存在' }, 404)
   return c.json({ code: 0, data: deleted })
+})
+
+// 设置课时课后练习（全量替换题目）
+courseRoutes.post('/lessons/:lessonId/problems', requireRole('admin'), async (c) => {
+  const lessonId = Number(c.req.param('lessonId'))
+  const body = await c.req.json().catch(() => null)
+  const problemIds = (body?.problemIds as number[] | undefined) ?? []
+  if (!Array.isArray(problemIds)) return c.json({ code: 400, message: '参数不合法' }, 400)
+
+  await db.delete(courseLessonProblems).where(eq(courseLessonProblems.lessonId, lessonId))
+  if (problemIds.length) {
+    await db
+      .insert(courseLessonProblems)
+      .values(problemIds.map((problemId, idx) => ({ lessonId, problemId, sortOrder: idx })))
+  }
+  return c.json({ code: 0, data: { lessonId, problemCount: problemIds.length } })
 })

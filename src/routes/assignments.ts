@@ -1,9 +1,17 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, or, type SQL } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 
 import { db } from '../db/client.js'
-import { assignmentProblems, assignments, problems, submissions, users } from '../db/schema.js'
+import {
+  assignmentClasses,
+  assignmentProblems,
+  assignmentUsers,
+  assignments,
+  problems,
+  submissions,
+  users
+} from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
 
@@ -12,9 +20,50 @@ const assignmentSchema = z.object({
   description: z.string().default(''),
   courseId: z.number().int().nullable().optional(),
   classId: z.number().int().nullable().optional(),
+  classIds: z.array(z.number().int()).optional(),
+  userIds: z.array(z.number().int()).optional(),
   startTime: z.string().datetime().optional(),
   endTime: z.string().datetime().optional()
 })
+
+// 全量替换作业分发目标（多个班级 + 单独学生）
+async function setAssignmentTargets(
+  assignmentId: number,
+  classIds: number[],
+  userIds: number[]
+) {
+  await db.delete(assignmentClasses).where(eq(assignmentClasses.assignmentId, assignmentId))
+  await db.delete(assignmentUsers).where(eq(assignmentUsers.assignmentId, assignmentId))
+  if (classIds.length) {
+    await db
+      .insert(assignmentClasses)
+      .values(classIds.map((classId) => ({ assignmentId, classId })))
+  }
+  if (userIds.length) {
+    await db
+      .insert(assignmentUsers)
+      .values(userIds.map((userId) => ({ assignmentId, userId })))
+  }
+}
+
+// 为作业列表附加 classIds（用于前端展示分发班级）
+async function attachClassIds(list: (typeof assignments.$inferSelect)[]) {
+  if (!list.length) return list
+  const classRows = await db
+    .select({
+      assignmentId: assignmentClasses.assignmentId,
+      classId: assignmentClasses.classId
+    })
+    .from(assignmentClasses)
+    .where(inArray(assignmentClasses.assignmentId, list.map((a) => a.id)))
+  const classMap = new Map<number, number[]>()
+  for (const r of classRows) {
+    const arr = classMap.get(r.assignmentId) ?? []
+    arr.push(r.classId)
+    classMap.set(r.assignmentId, arr)
+  }
+  return list.map((a) => ({ ...a, classIds: classMap.get(a.id) ?? [] }))
+}
 
 const bindProblemsSchema = z.object({
   problemIds: z.array(z.number().int())
@@ -29,18 +78,40 @@ assignmentRoutes.get('/', async (c) => {
   const role = c.get('role')
   if (role === 'teacher' || role === 'admin') {
     const list = await db.select().from(assignments).orderBy(desc(assignments.id))
-    return c.json({ code: 0, data: list })
+    return c.json({ code: 0, data: await attachClassIds(list) })
   }
+  const userId = c.get('userId')
   const [me] = await db
     .select({ classId: users.classId })
     .from(users)
-    .where(eq(users.id, c.get('userId')))
+    .where(eq(users.id, userId))
     .limit(1)
-  if (!me?.classId) return c.json({ code: 0, data: [] })
+  const myClassId = me?.classId ?? null
+
+  // 学生可见：所在班级被分配（含旧 classId 兼容）或 被单独分配
+  const classTargets = myClassId
+    ? await db
+        .select({ assignmentId: assignmentClasses.assignmentId })
+        .from(assignmentClasses)
+        .where(eq(assignmentClasses.classId, myClassId))
+    : []
+  const userTargets = await db
+    .select({ assignmentId: assignmentUsers.assignmentId })
+    .from(assignmentUsers)
+    .where(eq(assignmentUsers.userId, userId))
+  const targetIds = [
+    ...new Set([...classTargets, ...userTargets].map((r) => r.assignmentId))
+  ]
+
+  const conditions: SQL[] = []
+  if (myClassId) conditions.push(eq(assignments.classId, myClassId))
+  if (targetIds.length) conditions.push(inArray(assignments.id, targetIds))
+  if (!conditions.length) return c.json({ code: 0, data: [] })
+
   const list = await db
     .select()
     .from(assignments)
-    .where(eq(assignments.classId, me.classId))
+    .where(or(...conditions))
     .orderBy(desc(assignments.id))
   return c.json({ code: 0, data: list })
 })
@@ -51,7 +122,7 @@ assignmentRoutes.get('/my', requireRole('teacher', 'admin'), async (c) => {
   const role = c.get('role')
   const where = role === 'admin' ? undefined : eq(assignments.teacherId, userId)
   const list = await db.select().from(assignments).where(where).orderBy(desc(assignments.id))
-  return c.json({ code: 0, data: list })
+  return c.json({ code: 0, data: await attachClassIds(list) })
 })
 
 // 作业详情（含题目与当前用户得分）
@@ -106,10 +177,21 @@ assignmentRoutes.get('/:id', async (c) => {
   }
   const totalScore = Object.values(mine).reduce((a, b) => a + b, 0)
 
+  const classRows = await db
+    .select({ classId: assignmentClasses.classId })
+    .from(assignmentClasses)
+    .where(eq(assignmentClasses.assignmentId, id))
+  const userRows = await db
+    .select({ userId: assignmentUsers.userId })
+    .from(assignmentUsers)
+    .where(eq(assignmentUsers.assignmentId, id))
+
   return c.json({
     code: 0,
     data: {
       ...assignment,
+      classIds: classRows.map((r) => r.classId),
+      userIds: userRows.map((r) => r.userId),
       problems: problemList,
       myScores: mine,
       myTotalScore: totalScore
@@ -125,18 +207,24 @@ assignmentRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
     return c.json({ code: 400, message: '参数不合法', detail: parsed.error.flatten() }, 400)
   }
   const now = Date.now()
+  const isAdmin = c.get('role') === 'admin'
+  const classIds = parsed.data.classIds ?? []
+  const userIds = isAdmin ? (parsed.data.userIds ?? []) : []
   const [created] = await db
     .insert(assignments)
     .values({
       title: parsed.data.title,
       description: parsed.data.description,
       courseId: parsed.data.courseId ?? null,
-      classId: parsed.data.classId ?? null,
+      classId: parsed.data.classId ?? classIds[0] ?? null,
       teacherId: c.get('role') === 'admin' ? (parsed.data.courseId ? undefined : c.get('userId')) : c.get('userId'),
       startTime: parsed.data.startTime ? new Date(parsed.data.startTime) : new Date(now),
       endTime: parsed.data.endTime ? new Date(parsed.data.endTime) : new Date(now + 7 * 24 * 3600 * 1000)
     })
     .returning()
+  if (classIds.length || userIds.length) {
+    await setAssignmentTargets(created.id, classIds, userIds)
+  }
   return c.json({ code: 0, data: created })
 })
 
@@ -174,6 +262,14 @@ assignmentRoutes.patch('/:id', requireRole('teacher', 'admin'), async (c) => {
   const updateData: Record<string, unknown> = { ...parsed.data }
   if (parsed.data.startTime) updateData.startTime = new Date(parsed.data.startTime)
   if (parsed.data.endTime) updateData.endTime = new Date(parsed.data.endTime)
+  const isAdmin = c.get('role') === 'admin'
+  if (parsed.data.classIds || (isAdmin && parsed.data.userIds)) {
+    await setAssignmentTargets(
+      id,
+      parsed.data.classIds ?? [],
+      isAdmin ? (parsed.data.userIds ?? []) : []
+    )
+  }
   const [updated] = await db
     .update(assignments)
     .set(updateData)

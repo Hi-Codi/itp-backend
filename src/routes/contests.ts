@@ -1,9 +1,17 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, or, type SQL } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 
 import { db } from '../db/client.js'
-import { contestProblems, contests, problems, submissions, users } from '../db/schema.js'
+import {
+  contestClasses,
+  contestProblems,
+  contestUsers,
+  contests,
+  problems,
+  submissions,
+  users
+} from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
 
@@ -13,8 +21,45 @@ const contestSchema = z.object({
   startTime: z.string().datetime(),
   endTime: z.string().datetime(),
   isPublic: z.boolean().default(false),
-  classId: z.number().int().nullable().optional()
+  classId: z.number().int().nullable().optional(),
+  classIds: z.array(z.number().int()).optional(),
+  userIds: z.array(z.number().int()).optional()
 })
+
+// 全量替换比赛分发目标（多个班级 + 单独学生）
+async function setContestTargets(contestId: number, classIds: number[], userIds: number[]) {
+  await db.delete(contestClasses).where(eq(contestClasses.contestId, contestId))
+  await db.delete(contestUsers).where(eq(contestUsers.contestId, contestId))
+  if (classIds.length) {
+    await db
+      .insert(contestClasses)
+      .values(classIds.map((classId) => ({ contestId, classId })))
+  }
+  if (userIds.length) {
+    await db
+      .insert(contestUsers)
+      .values(userIds.map((userId) => ({ contestId, userId })))
+  }
+}
+
+// 为比赛列表附加 classIds（用于前端展示分发班级）
+async function attachClassIds(list: (typeof contests.$inferSelect)[]) {
+  if (!list.length) return list
+  const classRows = await db
+    .select({
+      contestId: contestClasses.contestId,
+      classId: contestClasses.classId
+    })
+    .from(contestClasses)
+    .where(inArray(contestClasses.contestId, list.map((a) => a.id)))
+  const classMap = new Map<number, number[]>()
+  for (const r of classRows) {
+    const arr = classMap.get(r.contestId) ?? []
+    arr.push(r.classId)
+    classMap.set(r.contestId, arr)
+  }
+  return list.map((a) => ({ ...a, classIds: classMap.get(a.id) ?? [] }))
+}
 
 const bindProblemsSchema = z.object({
   problems: z.array(
@@ -34,18 +79,38 @@ contestRoutes.get('/', async (c) => {
   const role = c.get('role')
   if (role === 'teacher' || role === 'admin') {
     const list = await db.select().from(contests).orderBy(desc(contests.id))
-    return c.json({ code: 0, data: list })
+    return c.json({ code: 0, data: await attachClassIds(list) })
   }
+  const userId = c.get('userId')
   const [me] = await db
     .select({ classId: users.classId })
     .from(users)
-    .where(eq(users.id, c.get('userId')))
+    .where(eq(users.id, userId))
     .limit(1)
-  if (!me?.classId) return c.json({ code: 0, data: [] })
+  const myClassId = me?.classId ?? null
+
+  // 学生可见：所在班级被分配（含旧 classId 兼容）或 被单独分配
+  const classTargets = myClassId
+    ? await db
+        .select({ contestId: contestClasses.contestId })
+        .from(contestClasses)
+        .where(eq(contestClasses.classId, myClassId))
+    : []
+  const userTargets = await db
+    .select({ contestId: contestUsers.contestId })
+    .from(contestUsers)
+    .where(eq(contestUsers.userId, userId))
+  const targetIds = [...new Set([...classTargets, ...userTargets].map((r) => r.contestId))]
+
+  const conditions: SQL[] = []
+  if (myClassId) conditions.push(eq(contests.classId, myClassId))
+  if (targetIds.length) conditions.push(inArray(contests.id, targetIds))
+  if (!conditions.length) return c.json({ code: 0, data: [] })
+
   const list = await db
     .select()
     .from(contests)
-    .where(eq(contests.classId, me.classId))
+    .where(or(...conditions))
     .orderBy(desc(contests.id))
   return c.json({ code: 0, data: list })
 })
@@ -56,7 +121,7 @@ contestRoutes.get('/my', requireRole('teacher', 'admin'), async (c) => {
   const role = c.get('role')
   const where = role === 'admin' ? undefined : eq(contests.createdBy, userId)
   const list = await db.select().from(contests).where(where).orderBy(desc(contests.id))
-  return c.json({ code: 0, data: list })
+  return c.json({ code: 0, data: await attachClassIds(list) })
 })
 
 // 比赛详情（含题目）
@@ -89,9 +154,23 @@ contestRoutes.get('/:id', async (c) => {
     return p ? { ...p, score: l.score, sortOrder: l.sortOrder } : null
   }).filter(Boolean)
 
+  const classRows = await db
+    .select({ classId: contestClasses.classId })
+    .from(contestClasses)
+    .where(eq(contestClasses.contestId, id))
+  const userRows = await db
+    .select({ userId: contestUsers.userId })
+    .from(contestUsers)
+    .where(eq(contestUsers.contestId, id))
+
   return c.json({
     code: 0,
-    data: { ...contest, problems: problemsWithScore }
+    data: {
+      ...contest,
+      classIds: classRows.map((r) => r.classId),
+      userIds: userRows.map((r) => r.userId),
+      problems: problemsWithScore
+    }
   })
 })
 
@@ -102,6 +181,9 @@ contestRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
   if (!parsed.success) {
     return c.json({ code: 400, message: '参数不合法', detail: parsed.error.flatten() }, 400)
   }
+  const isAdmin = c.get('role') === 'admin'
+  const classIds = parsed.data.classIds ?? []
+  const userIds = isAdmin ? (parsed.data.userIds ?? []) : []
   const [created] = await db
     .insert(contests)
     .values({
@@ -110,10 +192,13 @@ contestRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
       startTime: new Date(parsed.data.startTime),
       endTime: new Date(parsed.data.endTime),
       isPublic: parsed.data.isPublic,
-      classId: parsed.data.classId ?? null,
+      classId: parsed.data.classId ?? classIds[0] ?? null,
       createdBy: c.get('userId')
     })
     .returning()
+  if (classIds.length || userIds.length) {
+    await setContestTargets(created.id, classIds, userIds)
+  }
   return c.json({ code: 0, data: created })
 })
 
@@ -152,6 +237,14 @@ contestRoutes.patch('/:id', requireRole('teacher', 'admin'), async (c) => {
   const updateData: Record<string, unknown> = { ...parsed.data }
   if (parsed.data.startTime) updateData.startTime = new Date(parsed.data.startTime)
   if (parsed.data.endTime) updateData.endTime = new Date(parsed.data.endTime)
+  const isAdmin = c.get('role') === 'admin'
+  if (parsed.data.classIds || (isAdmin && parsed.data.userIds)) {
+    await setContestTargets(
+      id,
+      parsed.data.classIds ?? [],
+      isAdmin ? (parsed.data.userIds ?? []) : []
+    )
+  }
   const [updated] = await db
     .update(contests)
     .set(updateData)

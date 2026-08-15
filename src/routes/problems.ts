@@ -5,6 +5,7 @@ import {
   count,
   desc,
   eq,
+  inArray,
   like,
   or,
   type SQL
@@ -13,7 +14,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 
 import { db } from '../db/client.js'
-import { problems, testCases } from '../db/schema.js'
+import { favorites, problems, submissions, testCases } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
 
@@ -63,13 +64,30 @@ problemRoutes.get('/', async (c) => {
   const keyword = c.req.query('keyword')
   const difficulty = c.req.query('difficulty')
   const tag = c.req.query('tag')
+  const kind = c.req.query('kind') // favorite | wrong（收藏/错题筛选）
   const page = Math.max(1, Number(c.req.query('page') ?? 1))
   const pageSize = Math.max(1, Number(c.req.query('pageSize') ?? 10))
+
+  const userId = c.get('userId')
+  const role = c.get('role')
 
   const conditions: SQL[] = [eq(problems.status, 'approved'), eq(problems.isPublic, true)]
   if (keyword) conditions.push(like(problems.title, `%${keyword}%`))
   if (difficulty) conditions.push(eq(problems.difficulty, difficulty))
   if (tag) conditions.push(arrayContains(problems.tags, [tag]))
+
+  // 收藏/错题筛选（当前用户）
+  if (kind === 'favorite' || kind === 'wrong') {
+    const favs = await db
+      .select({ problemId: favorites.problemId })
+      .from(favorites)
+      .where(and(eq(favorites.userId, userId), eq(favorites.kind, kind)))
+    const favProblemIds = favs.map((f) => f.problemId)
+    if (!favProblemIds.length) {
+      return c.json({ code: 0, data: { list: [], total: 0, page, pageSize } })
+    }
+    conditions.push(inArray(problems.id, favProblemIds))
+  }
 
   const where = and(...conditions)
   const totalRows = await db.select({ value: count() }).from(problems).where(where)
@@ -83,7 +101,28 @@ problemRoutes.get('/', async (c) => {
     .limit(pageSize)
     .offset((page - 1) * pageSize)
 
-  return c.json({ code: 0, data: { list, total, page, pageSize } })
+  // 附加当前用户做题状态（accepted / attempted / none），对所有角色生效
+  const statusMap = new Map<number, string>()
+  if (list.length) {
+    const rows = await db
+      .select({ problemId: submissions.problemId, status: submissions.status })
+      .from(submissions)
+      .where(
+        and(eq(submissions.userId, userId), inArray(submissions.problemId, list.map((p) => p.id)))
+      )
+    for (const r of rows) {
+      const prev = statusMap.get(r.problemId) ?? 'none'
+      if (r.status === 'accepted') statusMap.set(r.problemId, 'accepted')
+      else if (prev !== 'accepted') statusMap.set(r.problemId, 'attempted')
+    }
+  }
+
+  const withStatus = list.map((p) => ({
+    ...p,
+    myStatus: statusMap.get(p.id) ?? 'none'
+  }))
+
+  return c.json({ code: 0, data: { list: withStatus, total, page, pageSize } })
 })
 
 // ---- 管理端：待审核题目 ----
@@ -156,7 +195,23 @@ problemRoutes.get('/:id', async (c) => {
     .from(testCases)
     .where(eq(testCases.problemId, id))
     .orderBy(asc(testCases.sortOrder))
-  return c.json({ code: 0, data: { ...problem, testCases: cases } })
+
+  // 当前用户收藏 / 错题标记状态
+  const favs = await db
+    .select({ kind: favorites.kind })
+    .from(favorites)
+    .where(and(eq(favorites.userId, c.get('userId')), eq(favorites.problemId, id)))
+  const favKinds = new Set(favs.map((f) => f.kind))
+
+  return c.json({
+    code: 0,
+    data: {
+      ...problem,
+      testCases: cases,
+      isFavorite: favKinds.has('favorite'),
+      isWrong: favKinds.has('wrong')
+    }
+  })
 })
 
 // ---- 教师端：创建题目 ----
@@ -314,6 +369,50 @@ problemRoutes.post('/:id/submit-review', requireRole('teacher', 'admin'), async 
     .returning()
   if (!updated) return c.json({ code: 404, message: '题目不存在' }, 404)
   return c.json({ code: 0, data: updated })
+})
+
+// ---- 学生：切换收藏 ----
+problemRoutes.post('/:id/favorite', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const userId = c.get('userId')
+  const existing = await db
+    .select()
+    .from(favorites)
+    .where(
+      and(
+        eq(favorites.userId, userId),
+        eq(favorites.problemId, id),
+        eq(favorites.kind, 'favorite')
+      )
+    )
+    .limit(1)
+  if (existing.length) {
+    await db.delete(favorites).where(eq(favorites.id, existing[0].id))
+    return c.json({ code: 0, data: { isFavorite: false } })
+  }
+  await db.insert(favorites).values({ userId, problemId: id, kind: 'favorite' })
+  return c.json({ code: 0, data: { isFavorite: true } })
+})
+
+// ---- 学生：切换错题标记 ----
+problemRoutes.post('/:id/wrong', async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  const userId = c.get('userId')
+  const existing = await db
+    .select()
+    .from(favorites)
+    .where(
+      and(eq(favorites.userId, userId), eq(favorites.problemId, id), eq(favorites.kind, 'wrong'))
+    )
+    .limit(1)
+  if (existing.length) {
+    await db.delete(favorites).where(eq(favorites.id, existing[0].id))
+    return c.json({ code: 0, data: { isWrong: false } })
+  }
+  await db.insert(favorites).values({ userId, problemId: id, kind: 'wrong' })
+  return c.json({ code: 0, data: { isWrong: true } })
 })
 
 // 兜底避免 /:id 匹配到未知资源时静默

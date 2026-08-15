@@ -15,6 +15,34 @@
       "when": 1786711262807,
       "tag": "0001_aberrant_the_stranger",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1786753298257,
+      "tag": "0002_flaky_garia",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1786756802771,
+      "tag": "0003_powerful_caretaker",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1786760311032,
+      "tag": "0004_clever_moonstone",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1786761470738,
+      "tag": "0005_curvy_excalibur",
+      "breakpoints": true
     }
   ]
 }

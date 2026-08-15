@@ -1,4 +1,5 @@
 import { serve } from '@hono/node-server'
+import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { logger } from 'hono/logger'
@@ -14,6 +15,7 @@ import { problemRoutes } from './routes/problems.js'
 import { settingRoutes } from './routes/settings.js'
 import { statsRoutes } from './routes/stats.js'
 import { submissionRoutes } from './routes/submissions.js'
+import { uploadRoutes } from './routes/upload.js'
 import { userRoutes } from './routes/users.js'
 
 const app = new Hono()
@@ -29,7 +31,11 @@ app.use(
 
 app.get('/', (c) => c.text('HiCodi ITP API'))
 
+// 上传文件静态服务
+app.use('/uploads/*', serveStatic({ root: './' }))
+
 app.route('/api/auth', authRoutes)
+app.route('/api/upload', uploadRoutes)
 app.route('/api/users', userRoutes)
 app.route('/api/problems', problemRoutes)
 app.route('/api/submissions', submissionRoutes)

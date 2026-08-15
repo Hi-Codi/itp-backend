@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray } from 'drizzle-orm'
 import { Hono } from 'hono'
 import { z } from 'zod'
 
@@ -26,9 +26,15 @@ async function setClassCourses(classId: number, courseIds: number[]) {
   }
 }
 
-// 班级列表（教师/管理员可见全部）
+// 班级列表（管理员：全部；教师：自己教授的班级）
 classRoutes.get('/', requireRole('teacher', 'admin'), async (c) => {
-  const list = await db.select().from(classes).orderBy(desc(classes.id))
+  const role = c.get('role')
+  const where = role === 'admin' ? undefined : eq(classes.teacherId, c.get('userId'))
+  const list = await db
+    .select()
+    .from(classes)
+    .where(where)
+    .orderBy(desc(classes.id))
   // 统计各班级成员数
   const counts = await db
     .select({
@@ -65,8 +71,23 @@ classRoutes.get('/my', requireRole('student'), async (c) => {
   return c.json({ code: 0, data: cls ?? null })
 })
 
+// 学生列表（教师/管理员创建作业、比赛时选择单独分发的学生）
+classRoutes.get('/students', requireRole('teacher', 'admin'), async (c) => {
+  const list = await db
+    .select({
+      id: users.id,
+      username: users.username,
+      name: users.name,
+      classId: users.classId
+    })
+    .from(users)
+    .where(eq(users.role, 'student'))
+    .orderBy(asc(users.id))
+  return c.json({ code: 0, data: list })
+})
+
 // 创建班级（可同时分配教师与课程）
-classRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
+classRoutes.post('/', requireRole('admin'), async (c) => {
   const body = await c.req.json().catch(() => null)
   const parsed = classSchema.safeParse(body)
   if (!parsed.success) {
@@ -84,7 +105,7 @@ classRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
 })
 
 // 更新班级
-classRoutes.patch('/:id', requireRole('teacher', 'admin'), async (c) => {
+classRoutes.patch('/:id', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => null)
   const parsed = classSchema.partial().safeParse(body)
@@ -107,7 +128,7 @@ classRoutes.patch('/:id', requireRole('teacher', 'admin'), async (c) => {
 })
 
 // 删除班级
-classRoutes.delete('/:id', requireRole('teacher', 'admin'), async (c) => {
+classRoutes.delete('/:id', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const [deleted] = await db.delete(classes).where(eq(classes.id, id)).returning({ id: classes.id })
   if (!deleted) return c.json({ code: 404, message: '班级不存在' }, 404)
@@ -130,7 +151,7 @@ classRoutes.get('/:id/courses', requireRole('teacher', 'admin'), async (c) => {
 })
 
 // 设置班级课程（全量替换）
-classRoutes.post('/:id/courses', requireRole('teacher', 'admin'), async (c) => {
+classRoutes.post('/:id/courses', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => null)
   const courseIds = (body?.courseIds as number[] | undefined) ?? []
@@ -156,7 +177,7 @@ classRoutes.get('/:id/members', requireRole('teacher', 'admin'), async (c) => {
 })
 
 // 添加学生到班级
-classRoutes.post('/:id/members', requireRole('teacher', 'admin'), async (c) => {
+classRoutes.post('/:id/members', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => null)
   const studentId = Number(body?.studentId)
@@ -179,7 +200,7 @@ classRoutes.post('/:id/members', requireRole('teacher', 'admin'), async (c) => {
 })
 
 // 批量添加学生（支持 studentIds 数组，管理端用）
-classRoutes.post('/:id/members/batch', requireRole('teacher', 'admin'), async (c) => {
+classRoutes.post('/:id/members/batch', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const body = await c.req.json().catch(() => null)
   const studentIds: number[] = (body?.studentIds as number[] | undefined) ?? []
@@ -202,7 +223,7 @@ classRoutes.post('/:id/members/batch', requireRole('teacher', 'admin'), async (c
 })
 
 // 移除学生
-classRoutes.delete('/:id/members/:studentId', requireRole('teacher', 'admin'), async (c) => {
+classRoutes.delete('/:id/members/:studentId', requireRole('admin'), async (c) => {
   const id = Number(c.req.param('id'))
   const studentId = Number(c.req.param('studentId'))
   await db

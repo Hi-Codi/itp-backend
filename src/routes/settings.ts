@@ -8,9 +8,9 @@ import { requireRole } from '../middleware/role.js'
 
 export const settingRoutes = new Hono<{ Variables: AuthVariables }>()
 
-// 公开配置（无需登录）：站点名、公告等
+// 公开配置（无需登录）：站点名、Logo、公告等
 settingRoutes.get('/public', async (c) => {
-  const keys = ['site_name', 'site_announcement']
+  const keys = ['site_name', 'site_logo', 'site_announcement']
   const rows = await db.select().from(settings)
   const map: Record<string, string> = {}
   for (const r of rows) {

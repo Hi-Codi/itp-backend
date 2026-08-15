@@ -151,6 +151,23 @@ export const submissions = pgTable(
   ]
 )
 
+// 学生收藏 / 错题标记（kind: favorite | wrong）
+export const favorites = pgTable(
+  'favorites',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    problemId: integer('problem_id')
+      .notNull()
+      .references(() => problems.id, { onDelete: 'cascade' }),
+    kind: varchar('kind', { length: 20 }).notNull().default('favorite'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [uniqueIndex('favorites_user_problem_kind_idx').on(t.userId, t.problemId, t.kind)]
+)
+
 // ==================== 教学 ====================
 
 export const courses = pgTable('courses', {
@@ -167,9 +184,28 @@ export const courseLessons = pgTable('course_lessons', {
     .notNull()
     .references(() => courses.id, { onDelete: 'cascade' }),
   title: varchar('title', { length: 255 }).notNull(),
+  summary: text('summary').notNull().default(''),
   content: text('content').notNull().default(''),
+  attachmentUrl: varchar('attachment_url', { length: 500 }).notNull().default(''),
+  pptUrl: varchar('ppt_url', { length: 500 }).notNull().default(''),
   sortOrder: integer('sort_order').notNull().default(0)
 })
+
+// 课时课后练习（关联系统题目）
+export const courseLessonProblems = pgTable(
+  'course_lesson_problems',
+  {
+    id: serial('id').primaryKey(),
+    lessonId: integer('lesson_id')
+      .notNull()
+      .references(() => courseLessons.id, { onDelete: 'cascade' }),
+    problemId: integer('problem_id')
+      .notNull()
+      .references(() => problems.id, { onDelete: 'cascade' }),
+    sortOrder: integer('sort_order').notNull().default(0)
+  },
+  (t) => [uniqueIndex('course_lesson_problems_lesson_problem_idx').on(t.lessonId, t.problemId)]
+)
 
 export const courseEnrollments = pgTable(
   'course_enrollments',
@@ -271,6 +307,66 @@ export const contestParticipants = pgTable(
   (t) => [uniqueIndex('contest_participants_contest_user_idx').on(t.contestId, t.userId)]
 )
 
+// 比赛分发目标：班级（一个比赛可同时分发给多个班级）
+export const contestClasses = pgTable(
+  'contest_classes',
+  {
+    id: serial('id').primaryKey(),
+    contestId: integer('contest_id')
+      .notNull()
+      .references(() => contests.id, { onDelete: 'cascade' }),
+    classId: integer('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' })
+  },
+  (t) => [uniqueIndex('contest_classes_contest_class_idx').on(t.contestId, t.classId)]
+)
+
+// 比赛分发目标：单独学生
+export const contestUsers = pgTable(
+  'contest_users',
+  {
+    id: serial('id').primaryKey(),
+    contestId: integer('contest_id')
+      .notNull()
+      .references(() => contests.id, { onDelete: 'cascade' }),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' })
+  },
+  (t) => [uniqueIndex('contest_users_contest_user_idx').on(t.contestId, t.userId)]
+)
+
+// 作业分发目标：班级（一个作业可同时分发给多个班级）
+export const assignmentClasses = pgTable(
+  'assignment_classes',
+  {
+    id: serial('id').primaryKey(),
+    assignmentId: integer('assignment_id')
+      .notNull()
+      .references(() => assignments.id, { onDelete: 'cascade' }),
+    classId: integer('class_id')
+      .notNull()
+      .references(() => classes.id, { onDelete: 'cascade' })
+  },
+  (t) => [uniqueIndex('assignment_classes_assignment_class_idx').on(t.assignmentId, t.classId)]
+)
+
+// 作业分发目标：单独学生
+export const assignmentUsers = pgTable(
+  'assignment_users',
+  {
+    id: serial('id').primaryKey(),
+    assignmentId: integer('assignment_id')
+      .notNull()
+      .references(() => assignments.id, { onDelete: 'cascade' }),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' })
+  },
+  (t) => [uniqueIndex('assignment_users_assignment_user_idx').on(t.assignmentId, t.userId)]
+)
+
 // ==================== 系统配置 ====================
 
 export const settings = pgTable('settings', {
@@ -286,7 +382,8 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   submissions: many(submissions),
   taughtCourses: many(courses),
   taughtAssignments: many(assignments),
-  createdContests: many(contests)
+  createdContests: many(contests),
+  favorites: many(favorites)
 }))
 
 export const classesRelations = relations(classes, ({ one, many }) => ({
@@ -304,7 +401,9 @@ export const classMembersRelations = relations(classMembers, ({ one }) => ({
 export const problemsRelations = relations(problems, ({ one, many }) => ({
   creator: one(users, { fields: [problems.createdBy], references: [users.id] }),
   testCases: many(testCases),
-  submissions: many(submissions)
+  submissions: many(submissions),
+  courseLessons: many(courseLessonProblems),
+  favorites: many(favorites)
 }))
 
 export const testCasesRelations = relations(testCases, ({ one }) => ({
@@ -332,8 +431,20 @@ export const coursesRelations = relations(courses, ({ one, many }) => ({
   classes: many(classCourses)
 }))
 
-export const courseLessonsRelations = relations(courseLessons, ({ one }) => ({
-  course: one(courses, { fields: [courseLessons.courseId], references: [courses.id] })
+export const courseLessonsRelations = relations(courseLessons, ({ one, many }) => ({
+  course: one(courses, { fields: [courseLessons.courseId], references: [courses.id] }),
+  problems: many(courseLessonProblems)
+}))
+
+export const courseLessonProblemsRelations = relations(courseLessonProblems, ({ one }) => ({
+  lesson: one(courseLessons, {
+    fields: [courseLessonProblems.lessonId],
+    references: [courseLessons.id]
+  }),
+  problem: one(problems, {
+    fields: [courseLessonProblems.problemId],
+    references: [problems.id]
+  })
 }))
 
 export const courseEnrollmentsRelations = relations(courseEnrollments, ({ one }) => ({
@@ -350,7 +461,9 @@ export const assignmentsRelations = relations(assignments, ({ one, many }) => ({
   course: one(courses, { fields: [assignments.courseId], references: [courses.id] }),
   class: one(classes, { fields: [assignments.classId], references: [classes.id] }),
   teacher: one(users, { fields: [assignments.teacherId], references: [users.id] }),
-  problems: many(assignmentProblems)
+  problems: many(assignmentProblems),
+  classTargets: many(assignmentClasses),
+  userTargets: many(assignmentUsers)
 }))
 
 export const assignmentProblemsRelations = relations(assignmentProblems, ({ one }) => ({
@@ -364,7 +477,9 @@ export const assignmentProblemsRelations = relations(assignmentProblems, ({ one 
 export const contestsRelations = relations(contests, ({ one, many }) => ({
   creator: one(users, { fields: [contests.createdBy], references: [users.id] }),
   problems: many(contestProblems),
-  participants: many(contestParticipants)
+  participants: many(contestParticipants),
+  classTargets: many(contestClasses),
+  userTargets: many(contestUsers)
 }))
 
 export const contestProblemsRelations = relations(contestProblems, ({ one }) => ({
@@ -375,6 +490,37 @@ export const contestProblemsRelations = relations(contestProblems, ({ one }) => 
 export const contestParticipantsRelations = relations(contestParticipants, ({ one }) => ({
   contest: one(contests, { fields: [contestParticipants.contestId], references: [contests.id] }),
   user: one(users, { fields: [contestParticipants.userId], references: [users.id] })
+}))
+
+export const assignmentClassesRelations = relations(assignmentClasses, ({ one }) => ({
+  assignment: one(assignments, {
+    fields: [assignmentClasses.assignmentId],
+    references: [assignments.id]
+  }),
+  class: one(classes, { fields: [assignmentClasses.classId], references: [classes.id] })
+}))
+
+export const assignmentUsersRelations = relations(assignmentUsers, ({ one }) => ({
+  assignment: one(assignments, {
+    fields: [assignmentUsers.assignmentId],
+    references: [assignments.id]
+  }),
+  user: one(users, { fields: [assignmentUsers.userId], references: [users.id] })
+}))
+
+export const contestClassesRelations = relations(contestClasses, ({ one }) => ({
+  contest: one(contests, { fields: [contestClasses.contestId], references: [contests.id] }),
+  class: one(classes, { fields: [contestClasses.classId], references: [classes.id] })
+}))
+
+export const contestUsersRelations = relations(contestUsers, ({ one }) => ({
+  contest: one(contests, { fields: [contestUsers.contestId], references: [contests.id] }),
+  user: one(users, { fields: [contestUsers.userId], references: [users.id] })
+}))
+
+export const favoritesRelations = relations(favorites, ({ one }) => ({
+  user: one(users, { fields: [favorites.userId], references: [users.id] }),
+  problem: one(problems, { fields: [favorites.problemId], references: [problems.id] })
 }))
 
 // ==================== 类型导出 ====================
