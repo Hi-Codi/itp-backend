@@ -79,7 +79,14 @@ problemRoutes.get('/', async (c) => {
     eq(problems.isPublic, true),
     isNull(problems.deletedAt)
   ]
-  if (keyword) conditions.push(like(problems.title, `%${keyword}%`))
+  if (keyword) {
+    const kwId = /^\d+$/.test(keyword) ? Number(keyword) : null
+    conditions.push(
+      kwId !== null
+        ? (or(eq(problems.id, kwId), like(problems.title, `%${keyword}%`)) as SQL)
+        : like(problems.title, `%${keyword}%`)
+    )
+  }
   const diffNum = Number(difficulty)
   if (difficulty && Number.isInteger(diffNum)) conditions.push(eq(problems.difficulty, diffNum))
   if (tag) conditions.push(arrayContains(problems.tags, [tag]))
@@ -105,7 +112,7 @@ problemRoutes.get('/', async (c) => {
     .select(PUBLIC_PROBLEM_FIELDS)
     .from(problems)
     .where(where)
-    .orderBy(desc(problems.id))
+    .orderBy(asc(problems.id))
     .limit(pageSize)
     .offset((page - 1) * pageSize)
 
@@ -222,10 +229,19 @@ problemRoutes.delete('/:id/permanent', requireRole('admin'), async (c) => {
 problemRoutes.get('/my', requireRole('teacher', 'admin'), async (c) => {
   const userId = c.get('userId')
   const role = c.get('role')
+  const keyword = c.req.query('keyword')
   const conditions: SQL[] =
     role === 'admin'
       ? [isNull(problems.deletedAt)]
       : [eq(problems.createdBy, userId), isNull(problems.deletedAt)]
+  if (keyword) {
+    const kwId = /^\d+$/.test(keyword) ? Number(keyword) : null
+    conditions.push(
+      kwId !== null
+        ? (or(eq(problems.id, kwId), like(problems.title, `%${keyword}%`)) as SQL)
+        : like(problems.title, `%${keyword}%`)
+    )
+  }
   const where = conditions.length ? and(...conditions) : undefined
 
   const list = await db
@@ -241,7 +257,7 @@ problemRoutes.get('/my', requireRole('teacher', 'admin'), async (c) => {
     })
     .from(problems)
     .where(where)
-    .orderBy(desc(problems.id))
+    .orderBy(asc(problems.id))
   return c.json({ code: 0, data: list })
 })
 

@@ -5,6 +5,7 @@ import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 import { config } from './config.js';
 import { errorHandler } from './middleware/error.js';
+import { aiRoutes } from './routes/ai.js';
 import { assignmentRoutes } from './routes/assignments.js';
 import { authRoutes } from './routes/auth.js';
 import { classRoutes } from './routes/classes.js';
@@ -31,6 +32,7 @@ app.get('/api/health', (c) => c.json({ code: 0, data: { ok: true, time: new Date
 // 上传文件静态服务
 app.use('/uploads/*', serveStatic({ root: './' }));
 app.route('/api/auth', authRoutes);
+app.route('/api/ai', aiRoutes);
 app.route('/api/upload', uploadRoutes);
 app.route('/api/users', userRoutes);
 app.route('/api/problems', problemRoutes);
