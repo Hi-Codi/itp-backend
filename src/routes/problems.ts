@@ -33,7 +33,8 @@ const problemSchema = z.object({
   tags: z.array(z.string()).default([]),
   timeLimit: z.number().int().min(1).max(30000).default(1000),
   memoryLimit: z.number().int().min(1).max(1024).default(256),
-  isPublic: z.boolean().default(false)
+  isPublic: z.boolean().default(false),
+  lgPid: z.string().max(50).default('')
 })
 
 const testCaseSchema = z.object({
@@ -393,7 +394,7 @@ problemRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
   if (!parsed.success) {
     return c.json({ code: 400, message: '参数不合法', detail: parsed.error.flatten() }, 400)
   }
-  const { title, description, inputDesc, outputDesc, sampleInput, sampleOutput, hint, difficulty, tags, timeLimit, memoryLimit, isPublic } =
+  const { title, description, inputDesc, outputDesc, sampleInput, sampleOutput, hint, difficulty, tags, timeLimit, memoryLimit, isPublic, lgPid } =
     parsed.data
 
   const [created] = await db
@@ -411,6 +412,7 @@ problemRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
       timeLimit,
       memoryLimit,
       isPublic,
+      lgPid,
       status: 'pending',
       createdBy: c.get('userId')
     })

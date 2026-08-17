@@ -100,7 +100,8 @@ export const problems = pgTable(
     createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-    deletedAt: timestamp('deleted_at', { withTimezone: true })
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+    lgPid: varchar('lg_pid', { length: 50 }).notNull().default('')
   },
   (t) => [index('problems_title_idx').on(t.title), index('problems_status_idx').on(t.status)]
 )
@@ -143,6 +144,8 @@ export const submissions = pgTable(
     timeUsed: integer('time_used').notNull().default(0),
     memoryUsed: integer('memory_used').notNull().default(0),
     judgeDetail: jsonb('judge_detail').$type<JudgeResult[]>().default([]),
+    judgeSource: varchar('judge_source', { length: 20 }).notNull().default('local'),
+    lgRequestId: varchar('lg_request_id', { length: 100 }).notNull().default(''),
     submittedAt: timestamp('submitted_at', { withTimezone: true }).notNull().defaultNow()
   },
   (t) => [

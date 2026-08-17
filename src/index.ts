@@ -13,6 +13,7 @@ import { classRoutes } from './routes/classes.js'
 import { contestRoutes } from './routes/contests.js'
 import { courseRoutes } from './routes/courses.js'
 import { problemRoutes } from './routes/problems.js'
+import { lgRoutes } from './routes/lg.js'
 import { settingRoutes } from './routes/settings.js'
 import { solutionRoutes } from './routes/solutions.js'
 import { statsRoutes } from './routes/stats.js'
@@ -59,6 +60,7 @@ app.route('/api/assignments', assignmentRoutes)
 app.route('/api/contests', contestRoutes)
 app.route('/api/classes', classRoutes)
 app.route('/api/stats', statsRoutes)
+app.route('/api/lg', lgRoutes)
 app.route('/api/settings', settingRoutes)
 app.route('/api/solutions', solutionRoutes)
 

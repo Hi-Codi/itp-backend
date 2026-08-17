@@ -6,6 +6,15 @@ import { db } from '../db/client.js'
 import { problems, submissions, users } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
+import {
+  getLgConfig,
+  isLgEnabled,
+  LgError,
+  lgFetchResult,
+  lgJudgeProblem,
+  mapLgLang,
+  mapLgStatus
+} from '../services/lgapi.js'
 
 const submitSchema = z.object({
   problemId: z.number().int(),
@@ -34,6 +43,40 @@ submissionRoutes.post('/', async (c) => {
     .where(and(eq(problems.id, problemId), eq(problems.status, 'approved')))
     .limit(1)
   if (!problem) return c.json({ code: 404, message: '题目不存在或未公开' }, 404)
+
+  // 洛谷远程评测：题目绑定洛谷 PID 且功能开启、语言受支持时走洛谷
+  const lgCfg = await getLgConfig()
+  if (problem.lgPid && isLgEnabled(lgCfg) && mapLgLang(language)) {
+    try {
+      const trackId = `${c.get('userId')}-${Date.now()}`
+      const requestId = await lgJudgeProblem({
+        pid: problem.lgPid,
+        lang: language,
+        code,
+        trackId
+      })
+      const [created] = await db
+        .insert(submissions)
+        .values({
+          problemId,
+          userId: c.get('userId'),
+          language,
+          code,
+          assignmentId: assignmentId ?? null,
+          contestId: contestId ?? null,
+          judgeSource: 'luogu',
+          lgRequestId: requestId
+        })
+        .returning()
+      return c.json({ code: 0, data: created })
+    } catch (e) {
+      const err = e as LgError
+      return c.json(
+        { code: err.status ?? 500, message: err.message },
+        (err.status ?? 500) as never
+      )
+    }
+  }
 
   const [created] = await db
     .insert(submissions)
@@ -144,6 +187,41 @@ submissionRoutes.get('/:id', async (c) => {
     return c.json({ code: 403, message: '无权限查看该提交' }, 403)
   }
 
+  // 洛谷远程评测：来源为洛谷且仍在评测中的提交，惰性查询结果并回填
+  const sub = row.submission
+  if (sub.judgeSource === 'luogu' && sub.lgRequestId && (sub.status === 'pending' || sub.status === 'judging')) {
+    try {
+      const lgResult = await lgFetchResult(sub.lgRequestId)
+      if (lgResult) {
+        const mapped = mapLgResult(lgResult)
+        await db.update(submissions).set(mapped).where(eq(submissions.id, id))
+        const [row2] = await db
+          .select({
+            submission: submissions,
+            problemTitle: problems.title,
+            username: users.username
+          })
+          .from(submissions)
+          .innerJoin(problems, eq(problems.id, submissions.problemId))
+          .innerJoin(users, eq(users.id, submissions.userId))
+          .where(eq(submissions.id, id))
+          .limit(1)
+        if (row2) {
+          return c.json({
+            code: 0,
+            data: {
+              ...row2.submission,
+              problemTitle: row2.problemTitle,
+              username: row2.username
+            }
+          })
+        }
+      }
+    } catch {
+      // 查询失败保持当前状态，下次刷新再查
+    }
+  }
+
   return c.json({
     code: 0,
     data: {
@@ -153,6 +231,54 @@ submissionRoutes.get('/:id', async (c) => {
     }
   })
 })
+
+// 洛谷评测结果 -> 提交更新字段（状态/得分/耗时/内存/测试点）
+function mapLgResult(lgResult: unknown) {
+  const data = (lgResult as { data?: { compile?: { success?: boolean; message?: string }; judge?: unknown } })?.data
+  const compile = data?.compile
+  if (compile && compile.success === false) {
+    return {
+      status: 'compile_error',
+      score: 0,
+      timeUsed: 0,
+      memoryUsed: 0,
+      judgeDetail: [
+        {
+          caseId: 0,
+          status: 'compile_error',
+          timeMs: 0,
+          memoryKb: 0,
+          detail: (compile.message ?? '').slice(0, 2000)
+        }
+      ]
+    }
+  }
+  const judge = (data?.judge ?? {}) as {
+    status?: number
+    score?: number
+    time?: number
+    memory?: number
+    subtasks?: {
+      cases?: { id?: number; status?: number; time?: number; memory?: number; description?: string }[]
+    }[]
+  }
+  const cases = (judge.subtasks ?? []).flatMap((st) =>
+    (st.cases ?? []).map((cs) => ({
+      caseId: Number(cs.id ?? 0),
+      status: mapLgStatus(Number(cs.status ?? 0)),
+      timeMs: Number(cs.time ?? 0),
+      memoryKb: Number(cs.memory ?? 0),
+      detail: String(cs.description ?? '')
+    }))
+  )
+  return {
+    status: mapLgStatus(Number(judge.status ?? 0)),
+    score: Number(judge.score ?? 0),
+    timeUsed: Number(judge.time ?? 0),
+    memoryUsed: Number(judge.memory ?? 0),
+    judgeDetail: cases
+  }
+}
 
 // 逐行 Diff（基于 LCS；大输入时退化为全删全加）
 function lineDiff(a: string, b: string) {
