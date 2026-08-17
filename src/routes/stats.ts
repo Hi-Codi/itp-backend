@@ -5,6 +5,7 @@ import { db } from '../db/client.js'
 import { auditLogs, classes, classMembers, problems, submissions, users } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
+import { exportBackup, listBackups } from '../services/backup.js'
 
 export const statsRoutes = new Hono<{ Variables: AuthVariables }>()
 
@@ -330,6 +331,18 @@ statsRoutes.get('/backup', requireRole('admin'), async (c) => {
       exportedAt: new Date().toISOString()
     }
   })
+})
+
+// 管理端：备份列表
+statsRoutes.get('/backups', requireRole('admin'), async (c) => {
+  const list = await listBackups()
+  return c.json({ code: 0, data: list })
+})
+
+// 管理端：手动触发落盘备份
+statsRoutes.post('/backup/run', requireRole('admin'), async (c) => {
+  const result = await exportBackup()
+  return c.json({ code: 0, data: result })
 })
 
 // 管理端：导出全部用户（数据备份）

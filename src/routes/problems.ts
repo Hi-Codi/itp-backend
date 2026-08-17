@@ -162,6 +162,67 @@ problemRoutes.get('/', async (c) => {
   return c.json({ code: 0, data: { list: withAc, total, page, pageSize } })
 })
 
+// ---- 个性化推荐（规则：薄弱标签 + 未做优先 + 难度偏易）----
+problemRoutes.get('/recommend', async (c) => {
+  const userId = c.get('userId')
+  const limit = Math.min(20, Math.max(1, Number(c.req.query('limit') ?? 5)))
+
+  const acRows = await db
+    .select({ problemId: submissions.problemId })
+    .from(submissions)
+    .where(and(eq(submissions.userId, userId), eq(submissions.status, 'accepted')))
+    .groupBy(submissions.problemId)
+  const acIds = new Set(acRows.map((r) => r.problemId))
+
+  const allRows = await db
+    .select({ problemId: submissions.problemId })
+    .from(submissions)
+    .where(eq(submissions.userId, userId))
+    .groupBy(submissions.problemId)
+  const attemptedIds = new Set(allRows.map((r) => r.problemId).filter((id) => !acIds.has(id)))
+
+  // 薄弱标签（来自错题）
+  const wrongFavs = await db
+    .select({ problemId: favorites.problemId })
+    .from(favorites)
+    .where(and(eq(favorites.userId, userId), eq(favorites.kind, 'wrong')))
+  const weakTags = new Set<string>()
+  if (wrongFavs.length) {
+    const weakProblems = await db
+      .select({ tags: problems.tags })
+      .from(problems)
+      .where(inArray(problems.id, wrongFavs.map((f) => f.problemId)))
+    for (const p of weakProblems) for (const t of p.tags) weakTags.add(t)
+  }
+
+  const candidates = await db
+    .select(PUBLIC_PROBLEM_FIELDS)
+    .from(problems)
+    .where(and(eq(problems.status, 'approved'), eq(problems.isPublic, true), isNull(problems.deletedAt)))
+
+  const scored = candidates
+    .filter((p) => !acIds.has(p.id))
+    .map((p) => {
+      let score = 0
+      const weakHit = p.tags.some((t) => weakTags.has(t))
+      if (weakHit) score += 100
+      if (!attemptedIds.has(p.id)) score += 50
+      else score -= 20
+      score += Math.max(0, 10 - p.difficulty)
+      return { p, score, weakHit }
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+
+  return c.json({
+    code: 0,
+    data: scored.map((s) => ({
+      ...s.p,
+      reason: s.weakHit ? '匹配薄弱知识点，建议优先练习' : '难度合适，推荐巩固提升'
+    }))
+  })
+})
+
 // ---- 管理端：待审核题目 ----
 problemRoutes.get('/reviews', requireRole('admin'), async (c) => {
   const status = c.req.query('status') ?? 'pending'
@@ -355,6 +416,52 @@ problemRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
     })
     .returning()
   return c.json({ code: 0, data: created })
+})
+
+// ---- 教师端：批量导入题目（JSON 数组）----
+problemRoutes.post('/import', requireRole('teacher', 'admin'), async (c) => {
+  const body = await c.req.json().catch(() => null)
+  const items: unknown[] = Array.isArray(body) ? body : Array.isArray(body?.items) ? body.items : []
+  if (!items.length) return c.json({ code: 400, message: '导入内容不能为空' }, 400)
+  if (items.length > 200) return c.json({ code: 400, message: '单次最多导入 200 道题' }, 400)
+
+  let success = 0
+  const errors: { index: number; message: string }[] = []
+  for (let i = 0; i < items.length; i++) {
+    const parsed = problemSchema.safeParse(items[i])
+    if (!parsed.success) {
+      errors.push({ index: i + 1, message: '字段不合法（需 title、difficulty 为 1~10 数字等）' })
+      continue
+    }
+    const { title, description, inputDesc, outputDesc, sampleInput, sampleOutput, hint, difficulty, tags, timeLimit, memoryLimit, isPublic } =
+      parsed.data
+    await db.insert(problems).values({
+      title,
+      description,
+      inputDesc,
+      outputDesc,
+      sampleInput,
+      sampleOutput,
+      hint,
+      difficulty,
+      tags,
+      timeLimit,
+      memoryLimit,
+      isPublic,
+      status: 'pending',
+      createdBy: c.get('userId')
+    })
+    success++
+  }
+  const ip = c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? ''
+  void writeAuditLog(
+    c.get('userId'),
+    c.get('username'),
+    'problem_import',
+    `批量导入题目 ${items.length} 条，成功 ${success}`,
+    ip
+  )
+  return c.json({ code: 0, data: { success, failed: errors.length, errors } })
 })
 
 // ---- 教师端：更新题目 ----

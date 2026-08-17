@@ -222,6 +222,26 @@ aiRoutes.post('/chat', async (c) => {
   )
 })
 
+// AI 个性化推荐语（基于推荐题目列表）
+aiRoutes.post('/recommend', async (c) => {
+  const body = await c.req.json().catch(() => null)
+  const ids: number[] = Array.isArray(body?.problemIds) ? body.problemIds : []
+  if (!ids.length) return c.json({ code: 400, message: '缺少推荐题目' }, 400)
+  const rows = await db
+    .select({ id: problems.id, title: problems.title, difficulty: problems.difficulty })
+    .from(problems)
+    .where(inArray(problems.id, ids))
+  if (!rows.length) return c.json({ code: 404, message: '推荐题目不存在' }, 404)
+  const listText = rows.map((p) => `#${p.id} ${p.title}（难度 ${p.difficulty}/10）`).join('；')
+  const userContent = `为我推荐了以下题目，请用简短友好的语言（120 字内）说明推荐理由与建议的练习顺序：\n${listText}`
+  return runAi(c, 'recommend', () =>
+    callChat([
+      { role: 'system', content: '你是信息学竞赛学习教练，回答简洁、鼓励性强、使用简体中文。' },
+      { role: 'user', content: userContent }
+    ])
+  )
+})
+
 // ==================== 教学侧 ====================
 
 // 教师是否可查看该班级（仅本人所带班级，admin 不限）
@@ -440,4 +460,81 @@ aiRoutes.post('/tag-suggest', requireRole('teacher', 'admin'), async (c) => {
         }
       })
   )
+})
+
+// AI 智能组卷（教师/管理员，基于自己的题目）
+aiRoutes.post('/paper', requireRole('teacher', 'admin'), async (c) => {
+  const body = await c.req.json().catch(() => null)
+  const count = Math.min(20, Math.max(1, Number(body?.count ?? 5)))
+  const minDiff = Math.max(1, Math.min(10, Number(body?.minDiff ?? 1)))
+  const maxDiff = Math.max(1, Math.min(10, Number(body?.maxDiff ?? 10)))
+  const target: string = String(body?.target ?? '').trim()
+  const role = c.get('role')
+  const userId = c.get('userId')
+
+  const conditions: SQL[] = [isNull(problems.deletedAt)]
+  if (role !== 'admin') conditions.push(eq(problems.createdBy, userId))
+  const candidates = await db
+    .select({
+      id: problems.id,
+      title: problems.title,
+      difficulty: problems.difficulty,
+      tags: problems.tags
+    })
+    .from(problems)
+    .where(and(...conditions))
+  const filtered = candidates.filter((p) => p.difficulty >= minDiff && p.difficulty <= maxDiff)
+  if (!filtered.length) return c.json({ code: 400, message: '当前条件下无可用题目' }, 400)
+
+  const titles = new Map(candidates.map((p) => [p.id, p.title]))
+  try {
+    const listText = filtered
+      .map((p) => `#${p.id} ${p.title}（难度 ${p.difficulty}，标签：${p.tags.join('/') || '无'}）`)
+      .join('\n')
+    const userContent = `【组卷要求】题目数量：${count}，难度范围：${minDiff}~${maxDiff}${target ? `，目标：${target}` : ''}\n【候选题目】\n${listText}`
+    const content = await callChat(
+      [
+        { role: 'system', content: AI_PROMPTS.paper },
+        { role: 'user', content: userContent }
+      ],
+      { json: true, temperature: 0.3 }
+    )
+    const parsed = JSON.parse(content) as {
+      problems?: { id: number; score?: number }[]
+      note?: string
+    }
+    const validIds = new Set(filtered.map((p) => p.id))
+    const picked = (parsed.problems ?? [])
+      .map((p) => ({
+        id: Number(p.id),
+        score: Number.isInteger(Number(p.score)) ? Number(p.score) : 100
+      }))
+      .filter((p) => Number.isInteger(p.id) && validIds.has(p.id))
+      .slice(0, count)
+    if (picked.length) {
+      void writeAuditLog(userId, c.get('username'), 'ai_paper', 'AI 智能组卷', getIp(c))
+      return c.json({
+        code: 0,
+        data: {
+          problems: picked.map((p) => ({
+            id: p.id,
+            title: titles.get(p.id) ?? `#${p.id}`,
+            score: p.score
+          })),
+          note: parsed.note ?? ''
+        }
+      })
+    }
+    throw new Error('AI 未返回有效题目')
+  } catch {
+    // AI 不可用时降级：按难度从低到高选取
+    const picked = [...filtered].sort((a, b) => a.difficulty - b.difficulty).slice(0, count)
+    return c.json({
+      code: 0,
+      data: {
+        problems: picked.map((p) => ({ id: p.id, title: p.title, score: 100 })),
+        note: '（AI 暂不可用，已按难度从低到高自动选题）'
+      }
+    })
+  }
 })

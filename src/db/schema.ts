@@ -169,6 +169,57 @@ export const favorites = pgTable(
   (t) => [uniqueIndex('favorites_user_problem_kind_idx').on(t.userId, t.problemId, t.kind)]
 )
 
+// 题解（社区）
+export const solutions = pgTable(
+  'solutions',
+  {
+    id: serial('id').primaryKey(),
+    problemId: integer('problem_id')
+      .notNull()
+      .references(() => problems.id, { onDelete: 'cascade' }),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    content: text('content').notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [index('solutions_problem_idx').on(t.problemId)]
+)
+
+// 题解评论
+export const solutionComments = pgTable(
+  'solution_comments',
+  {
+    id: serial('id').primaryKey(),
+    solutionId: integer('solution_id')
+      .notNull()
+      .references(() => solutions.id, { onDelete: 'cascade' }),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    content: text('content').notNull().default(''),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [index('solution_comments_solution_idx').on(t.solutionId)]
+)
+
+// 题解点赞
+export const solutionLikes = pgTable(
+  'solution_likes',
+  {
+    id: serial('id').primaryKey(),
+    solutionId: integer('solution_id')
+      .notNull()
+      .references(() => solutions.id, { onDelete: 'cascade' }),
+    userId: integer('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [uniqueIndex('solution_likes_solution_user_idx').on(t.solutionId, t.userId)]
+)
+
 // 操作日志（审计）
 export const auditLogs = pgTable('audit_logs', {
   id: serial('id').primaryKey(),

@@ -14,6 +14,7 @@ import { contestRoutes } from './routes/contests.js'
 import { courseRoutes } from './routes/courses.js'
 import { problemRoutes } from './routes/problems.js'
 import { settingRoutes } from './routes/settings.js'
+import { solutionRoutes } from './routes/solutions.js'
 import { statsRoutes } from './routes/stats.js'
 import { tagRoutes } from './routes/tags.js'
 import { templateRoutes } from './routes/templates.js'
@@ -21,6 +22,7 @@ import { submissionRoutes } from './routes/submissions.js'
 import { notificationRoutes } from './routes/notifications.js'
 import { uploadRoutes } from './routes/upload.js'
 import { userRoutes } from './routes/users.js'
+import { scheduleBackup } from './services/backup.js'
 
 const app = new Hono()
 
@@ -58,9 +60,13 @@ app.route('/api/contests', contestRoutes)
 app.route('/api/classes', classRoutes)
 app.route('/api/stats', statsRoutes)
 app.route('/api/settings', settingRoutes)
+app.route('/api/solutions', solutionRoutes)
 
 app.notFound((c) => c.json({ code: 404, message: '接口不存在' }, 404))
 app.onError(errorHandler)
+
+// 自动定时备份（每小时检查，距上次备份 >= 24h 触发，保留最近 7 份）
+scheduleBackup()
 
 serve(
   {

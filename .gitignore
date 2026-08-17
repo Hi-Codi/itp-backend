@@ -28,4 +28,7 @@ lerna-debug.log*
 .DS_Store
 
 # uploads
+backups/
 uploads/
+
+dist/
