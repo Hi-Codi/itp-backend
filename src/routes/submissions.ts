@@ -18,7 +18,7 @@ import {
 
 const submitSchema = z.object({
   problemId: z.number().int(),
-  language: z.enum(['cpp', 'python', 'java', 'go']),
+  language: z.enum(['cpp', 'python', 'java', 'go', 'rust', 'pascal']),
   code: z.string().min(1).max(200000),
   assignmentId: z.number().int().nullable().optional(),
   contestId: z.number().int().nullable().optional()

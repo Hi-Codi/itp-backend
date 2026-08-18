@@ -442,3 +442,66 @@ assignmentRoutes.get('/:id/scoreboard', requireRole('teacher', 'admin'), async (
 
   return c.json({ code: 0, data: { problemCount: problemIds.length, scoreboard } })
 })
+
+// 教师端：作业提交明细（每用户每题取最新一条，供 AI 批量点评等）
+assignmentRoutes.get('/:id/submissions', requireRole('teacher', 'admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  const [assignment] = await db.select().from(assignments).where(eq(assignments.id, id)).limit(1)
+  if (!assignment) return c.json({ code: 404, message: '作业不存在' }, 404)
+  if (c.get('role') !== 'admin' && assignment.teacherId !== c.get('userId')) {
+    return c.json({ code: 403, message: '无权限操作该作业' }, 403)
+  }
+  const links = await db
+    .select()
+    .from(assignmentProblems)
+    .where(eq(assignmentProblems.assignmentId, id))
+  const problemIds = links.map((l) => l.problemId)
+  const subs = problemIds.length
+    ? await db
+        .select({
+          id: submissions.id,
+          userId: submissions.userId,
+          problemId: submissions.problemId,
+          language: submissions.language,
+          status: submissions.status,
+          score: submissions.score,
+          submittedAt: submissions.submittedAt
+        })
+        .from(submissions)
+        .where(and(eq(submissions.assignmentId, id), inArray(submissions.problemId, problemIds)))
+        .orderBy(desc(submissions.id))
+    : []
+  const best = new Map<string, (typeof subs)[number]>()
+  for (const s of subs) {
+    const key = `${s.userId}_${s.problemId}`
+    if (!best.has(key)) best.set(key, s)
+  }
+  const userIds = [...new Set(subs.map((s) => s.userId))]
+  const userRows = userIds.length
+    ? await db
+        .select({ id: users.id, username: users.username, name: users.name })
+        .from(users)
+        .where(inArray(users.id, userIds))
+    : []
+  const userMap = new Map(userRows.map((u) => [u.id, u] as const))
+  const problemRows = problemIds.length
+    ? await db
+        .select({ id: problems.id, title: problems.title })
+        .from(problems)
+        .where(inArray(problems.id, problemIds))
+    : []
+  const problemMap = new Map(problemRows.map((p) => [p.id, p] as const))
+  const list = [...best.values()].map((s) => ({
+    id: s.id,
+    userId: s.userId,
+    problemId: s.problemId,
+    language: s.language,
+    status: s.status,
+    score: s.score,
+    submittedAt: s.submittedAt,
+    username: userMap.get(s.userId)?.username ?? '',
+    name: userMap.get(s.userId)?.name ?? '',
+    problemTitle: problemMap.get(s.problemId)?.title ?? `#${s.problemId}`
+  }))
+  return c.json({ code: 0, data: list })
+})

@@ -61,6 +61,47 @@ statsRoutes.get('/overview', async (c) => {
   })
 })
 
+// 管理端：近 N 天注册 / 提交 / AC 趋势
+statsRoutes.get('/trends', requireRole('admin'), async (c) => {
+  const days = Math.min(60, Math.max(1, Number(c.req.query('days') ?? 14)))
+  const since = new Date(Date.now() - (days - 1) * 24 * 3600 * 1000)
+  const [userRows, subRows, acRows] = await Promise.all([
+    db
+      .select({ createdAt: users.createdAt })
+      .from(users)
+      .where(gte(users.createdAt, since)),
+    db
+      .select({ submittedAt: submissions.submittedAt })
+      .from(submissions)
+      .where(gte(submissions.submittedAt, since)),
+    db
+      .select({ submittedAt: submissions.submittedAt })
+      .from(submissions)
+      .where(and(gte(submissions.submittedAt, since), eq(submissions.status, 'accepted')))
+  ])
+  const map = new Map<string, { register: number; submit: number; ac: number }>()
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(Date.now() - i * 24 * 3600 * 1000).toISOString().slice(0, 10)
+    map.set(d, { register: 0, submit: 0, ac: 0 })
+  }
+  for (const r of userRows) {
+    const key = new Date(r.createdAt).toISOString().slice(0, 10)
+    if (map.has(key)) map.get(key)!.register++
+  }
+  for (const r of subRows) {
+    const key = new Date(r.submittedAt).toISOString().slice(0, 10)
+    if (map.has(key)) map.get(key)!.submit++
+  }
+  for (const r of acRows) {
+    const key = new Date(r.submittedAt).toISOString().slice(0, 10)
+    if (map.has(key)) map.get(key)!.ac++
+  }
+  return c.json({
+    code: 0,
+    data: [...map.entries()].map(([date, v]) => ({ date, ...v }))
+  })
+})
+
 // 学生端：我的做题统计
 statsRoutes.get('/me', async (c) => {
   const userId = c.get('userId')
@@ -138,6 +179,104 @@ statsRoutes.get('/me', async (c) => {
   })
 })
 
+// 学生端：成就 / 学习目标（连续天数、经验等级、徽章）
+statsRoutes.get('/achievements', async (c) => {
+  const userId = c.get('userId')
+
+  const rows = await db
+    .select({
+      status: submissions.status,
+      problemId: submissions.problemId,
+      submittedAt: submissions.submittedAt
+    })
+    .from(submissions)
+    .where(eq(submissions.userId, userId))
+
+  // 本地日期（Asia/Shanghai +8）
+  const daySet = new Set<string>()
+  const acProblemIds = new Set<number>()
+  let acCount = 0
+  for (const r of rows) {
+    const local = new Date(new Date(r.submittedAt).getTime() + 8 * 3600 * 1000)
+    daySet.add(local.toISOString().slice(0, 10))
+    if (r.status === 'accepted') {
+      acCount++
+      acProblemIds.add(r.problemId)
+    }
+  }
+
+  // 经验值：提交 +2、AC +10、首次 AC 新题 +30
+  const exp = rows.length * 2 + acCount * 10 + acProblemIds.size * 30
+  const levelExp = 200
+  const level = Math.floor(exp / levelExp) + 1
+  const levelProgress = Math.round(((exp % levelExp) / levelExp) * 100)
+
+  // 当前连续做题天数（今天未做则从昨天起算）
+  const today = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10)
+  let streakDays = 0
+  let cursor = new Date(today + 'T00:00:00Z').getTime()
+  while (daySet.has(new Date(cursor).toISOString().slice(0, 10))) {
+    streakDays++
+    cursor -= 86400000
+  }
+  if (streakDays === 0) {
+    cursor = new Date(today + 'T00:00:00Z').getTime() - 86400000
+    while (daySet.has(new Date(cursor).toISOString().slice(0, 10))) {
+      streakDays++
+      cursor -= 86400000
+    }
+  }
+
+  // 历史最长连续
+  const days = [...daySet].sort()
+  let maxStreak = 0
+  let run = 0
+  let prev = 0
+  for (let i = 0; i < days.length; i++) {
+    const t = new Date(days[i] + 'T00:00:00Z').getTime()
+    if (i === 0 || t - prev === 86400000) run++
+    else run = 1
+    prev = t
+    if (run > maxStreak) maxStreak = run
+  }
+
+  // 硬核玩家：AC 过难度 ≥8 的题
+  let hardSolved = false
+  if (acProblemIds.size) {
+    const hard = await db
+      .select({ id: problems.id })
+      .from(problems)
+      .where(and(inArray(problems.id, [...acProblemIds]), gte(problems.difficulty, 8)))
+      .limit(1)
+    hardSolved = hard.length > 0
+  }
+
+  const badges = [
+    { id: 'first_submit', name: '初出茅庐', icon: '✏️', desc: '完成第一次提交', unlocked: rows.length > 0 },
+    { id: 'first_ac', name: '旗开得胜', icon: '🏆', desc: '首次通过题目', unlocked: acProblemIds.size > 0 },
+    { id: 'ac_10', name: '渐入佳境', icon: '🔥', desc: '通过 10 道题', unlocked: acProblemIds.size >= 10 },
+    { id: 'ac_30', name: '题海高手', icon: '💎', desc: '通过 30 道题', unlocked: acProblemIds.size >= 30 },
+    { id: 'submit_100', name: '百炼成钢', icon: '⚡', desc: '累计提交 100 次', unlocked: rows.length >= 100 },
+    { id: 'streak_3', name: '小试牛刀', icon: '📅', desc: '连续做题 3 天', unlocked: maxStreak >= 3 },
+    { id: 'streak_7', name: '坚持不懈', icon: '📅', desc: '连续做题 7 天', unlocked: maxStreak >= 7 },
+    { id: 'streak_30', name: '持之以恒', icon: '👑', desc: '连续做题 30 天', unlocked: maxStreak >= 30 },
+    { id: 'hard_solver', name: '硬核玩家', icon: '🚀', desc: '通过 1 道难度 8 以上的题', unlocked: hardSolved }
+  ]
+
+  return c.json({
+    code: 0,
+    data: {
+      streakDays,
+      maxStreakDays: maxStreak,
+      exp,
+      level,
+      levelProgress,
+      levelExp,
+      badges
+    }
+  })
+})
+
 // 教师端：我的学生列表（教师只返回自己带的班级的学生；管理员返回全部学生）
 statsRoutes.get('/students', requireRole('teacher', 'admin'), async (c) => {
   const role = c.get('role')
@@ -173,6 +312,85 @@ statsRoutes.get('/students', requireRole('teacher', 'admin'), async (c) => {
     .where(inArray(classMembers.classId, classIds))
     .orderBy(asc(users.id))
   return c.json({ code: 0, data: rows })
+})
+
+// 教师端：学生分层分组（按 AC 题目数分 A/B/C 层，便于分层教学）
+statsRoutes.get('/grouping', requireRole('teacher', 'admin'), async (c) => {
+  const role = c.get('role')
+  const userId = c.get('userId')
+  let studentRows: { id: number; username: string; name: string; classId: number | null }[]
+  if (role === 'admin') {
+    studentRows = await db
+      .select({
+        id: users.id,
+        username: users.username,
+        name: users.name,
+        classId: users.classId
+      })
+      .from(users)
+      .where(eq(users.role, 'student'))
+      .orderBy(asc(users.id))
+  } else {
+    const myClasses = await db
+      .select({ id: classes.id })
+      .from(classes)
+      .where(eq(classes.teacherId, userId))
+    const classIds = myClasses.map((c) => c.id)
+    if (!classIds.length) {
+      return c.json({ code: 0, data: { students: [], summary: { A: 0, B: 0, C: 0 } } })
+    }
+    studentRows = await db
+      .select({
+        id: users.id,
+        username: users.username,
+        name: users.name,
+        classId: users.classId
+      })
+      .from(classMembers)
+      .innerJoin(users, eq(users.id, classMembers.studentId))
+      .where(inArray(classMembers.classId, classIds))
+      .orderBy(asc(users.id))
+  }
+  if (!studentRows.length) {
+    return c.json({ code: 0, data: { students: [], summary: { A: 0, B: 0, C: 0 } } })
+  }
+  const ids = studentRows.map((s) => s.id)
+  const allRows = await db
+    .select({
+      userId: submissions.userId,
+      status: submissions.status,
+      problemId: submissions.problemId
+    })
+    .from(submissions)
+    .where(inArray(submissions.userId, ids))
+  const subCount = new Map<number, number>()
+  const acSet = new Map<number, Set<number>>()
+  for (const r of allRows) {
+    subCount.set(r.userId, (subCount.get(r.userId) ?? 0) + 1)
+    if (r.status === 'accepted') {
+      if (!acSet.has(r.userId)) acSet.set(r.userId, new Set())
+      acSet.get(r.userId)!.add(r.problemId)
+    }
+  }
+  const THRESHOLD_A = 15
+  const THRESHOLD_B = 6
+  const summary: Record<'A' | 'B' | 'C', number> = { A: 0, B: 0, C: 0 }
+  const students = studentRows.map((s) => {
+    const solved = acSet.get(s.id)?.size ?? 0
+    const group = solved >= THRESHOLD_A ? 'A' : solved >= THRESHOLD_B ? 'B' : 'C'
+    summary[group]++
+    return {
+      ...s,
+      submissions: subCount.get(s.id) ?? 0,
+      accepted: solved,
+      solvedProblems: solved,
+      group
+    }
+  })
+  return c.json({
+    code: 0,
+    data: { students, summary, thresholds: { A: THRESHOLD_A, B: THRESHOLD_B } }
+  })
 })
 
 // 教师端：学生统计（教师仅可查看自己带的班级的学生）
@@ -282,6 +500,91 @@ statsRoutes.get('/judge', requireRole('admin'), async (c) => {
   return c.json({
     code: 0,
     data: { pending: pending[0]?.value ?? 0, judging: judging[0]?.value ?? 0 }
+  })
+})
+
+// 管理端：判题机详情（队列 / 失败任务 / 语言分布）
+statsRoutes.get('/judge/detail', requireRole('admin'), async (c) => {
+  const [pending, judging, failedRows, langRows, queueRows] = await Promise.all([
+    db.select({ value: count() }).from(submissions).where(eq(submissions.status, 'pending')),
+    db.select({ value: count() }).from(submissions).where(eq(submissions.status, 'judging')),
+    db
+      .select({
+        id: submissions.id,
+        problemId: submissions.problemId,
+        userId: submissions.userId,
+        status: submissions.status,
+        language: submissions.language,
+        submittedAt: submissions.submittedAt
+      })
+      .from(submissions)
+      .where(
+        inArray(submissions.status, [
+          'wrong_answer',
+          'compile_error',
+          'time_limit_exceeded',
+          'memory_limit_exceeded',
+          'runtime_error',
+          'partial'
+        ])
+      )
+      .orderBy(desc(submissions.id))
+      .limit(20),
+    db
+      .select({ language: submissions.language, cnt: count() })
+      .from(submissions)
+      .groupBy(submissions.language),
+    db
+      .select({
+        id: submissions.id,
+        problemId: submissions.problemId,
+        userId: submissions.userId,
+        status: submissions.status,
+        language: submissions.language,
+        submittedAt: submissions.submittedAt
+      })
+      .from(submissions)
+      .where(inArray(submissions.status, ['pending', 'judging']))
+      .orderBy(desc(submissions.id))
+      .limit(20)
+  ])
+
+  const ids = new Set<number>([...failedRows, ...queueRows].map((r) => r.userId))
+  const userRows = ids.size
+    ? await db
+        .select({ id: users.id, username: users.username })
+        .from(users)
+        .where(inArray(users.id, [...ids]))
+    : []
+  const userMap = new Map(userRows.map((u) => [u.id, u.username]))
+  const pids = new Set<number>([...failedRows, ...queueRows].map((r) => r.problemId))
+  const problemRows = pids.size
+    ? await db
+        .select({ id: problems.id, title: problems.title })
+        .from(problems)
+        .where(inArray(problems.id, [...pids]))
+    : []
+  const problemMap = new Map(problemRows.map((p) => [p.id, p.title]))
+
+  const decorate = (rows: typeof failedRows) =>
+    rows.map((r) => ({
+      id: r.id,
+      username: userMap.get(r.userId) ?? `#${r.userId}`,
+      problemTitle: problemMap.get(r.problemId) ?? `#${r.problemId}`,
+      status: r.status,
+      language: r.language,
+      submittedAt: r.submittedAt
+    }))
+
+  return c.json({
+    code: 0,
+    data: {
+      pending: pending[0]?.value ?? 0,
+      judging: judging[0]?.value ?? 0,
+      failed: decorate(failedRows),
+      languages: langRows.map((r) => ({ language: r.language, count: r.cnt })),
+      queue: decorate(queueRows)
+    }
   })
 })
 

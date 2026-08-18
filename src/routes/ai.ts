@@ -242,6 +242,33 @@ aiRoutes.post('/recommend', async (c) => {
   )
 })
 
+// AI 错题复习计划（基于学生错题本）
+aiRoutes.post('/review-plan', async (c) => {
+  const body = await c.req.json().catch(() => null)
+  const items: { id: number; title: string; difficulty: number; tags?: string[] }[] = Array.isArray(
+    body?.items
+  )
+    ? body.items
+    : []
+  if (!items.length) return c.json({ code: 400, message: '错题本为空，暂无可复习的错题' }, 400)
+  const listText = items
+    .slice(0, 30)
+    .map(
+      (p) =>
+        `#${p.id} ${p.title}（难度 ${p.difficulty}/10${
+          p.tags?.length ? `，标签：${p.tags.join('/')}` : ''
+        }）`
+    )
+    .join('\n')
+  const userContent = `我的错题本中有以下题目，请生成一份 5~7 天的错题复习计划：\n${listText}`
+  return runAi(c, 'review_plan', () =>
+    callChat([
+      { role: 'system', content: AI_PROMPTS.reviewPlan },
+      { role: 'user', content: userContent }
+    ])
+  )
+})
+
 // ==================== 教学侧 ====================
 
 // 教师是否可查看该班级（仅本人所带班级，admin 不限）

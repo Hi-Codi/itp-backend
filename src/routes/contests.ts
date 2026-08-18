@@ -398,3 +398,66 @@ contestRoutes.get('/:id/ranking', async (c) => {
 
   return c.json({ code: 0, data: ranking })
 })
+
+// 教师端：比赛提交明细（每用户每题取最新一条，供 AI 批量点评等）
+contestRoutes.get('/:id/submissions', requireRole('teacher', 'admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  const [contest] = await db.select().from(contests).where(eq(contests.id, id)).limit(1)
+  if (!contest) return c.json({ code: 404, message: '比赛不存在' }, 404)
+  if (c.get('role') !== 'admin' && contest.createdBy !== c.get('userId')) {
+    return c.json({ code: 403, message: '无权限操作该比赛' }, 403)
+  }
+  const links = await db
+    .select()
+    .from(contestProblems)
+    .where(eq(contestProblems.contestId, id))
+  const problemIds = links.map((l) => l.problemId)
+  const subs = problemIds.length
+    ? await db
+        .select({
+          id: submissions.id,
+          userId: submissions.userId,
+          problemId: submissions.problemId,
+          language: submissions.language,
+          status: submissions.status,
+          score: submissions.score,
+          submittedAt: submissions.submittedAt
+        })
+        .from(submissions)
+        .where(and(eq(submissions.contestId, id), inArray(submissions.problemId, problemIds)))
+        .orderBy(desc(submissions.id))
+    : []
+  const best = new Map<string, (typeof subs)[number]>()
+  for (const s of subs) {
+    const key = `${s.userId}_${s.problemId}`
+    if (!best.has(key)) best.set(key, s)
+  }
+  const userIds = [...new Set(subs.map((s) => s.userId))]
+  const userRows = userIds.length
+    ? await db
+        .select({ id: users.id, username: users.username, name: users.name })
+        .from(users)
+        .where(inArray(users.id, userIds))
+    : []
+  const userMap = new Map(userRows.map((u) => [u.id, u] as const))
+  const problemRows = problemIds.length
+    ? await db
+        .select({ id: problems.id, title: problems.title })
+        .from(problems)
+        .where(inArray(problems.id, problemIds))
+    : []
+  const problemMap = new Map(problemRows.map((p) => [p.id, p] as const))
+  const list = [...best.values()].map((s) => ({
+    id: s.id,
+    userId: s.userId,
+    problemId: s.problemId,
+    language: s.language,
+    status: s.status,
+    score: s.score,
+    submittedAt: s.submittedAt,
+    username: userMap.get(s.userId)?.username ?? '',
+    name: userMap.get(s.userId)?.name ?? '',
+    problemTitle: problemMap.get(s.problemId)?.title ?? `#${s.problemId}`
+  }))
+  return c.json({ code: 0, data: list })
+})

@@ -51,6 +51,8 @@ export function mapLgLang(lang: string): string | null {
       return 'java/8'
     case 'go':
       return 'go'
+    case 'rust':
+      return 'rust'
     default:
       return null
   }
