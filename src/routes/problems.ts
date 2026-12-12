@@ -363,11 +363,18 @@ problemRoutes.get('/:id', async (c) => {
     .limit(1)
   if (!problem) return c.json({ code: 404, message: '题目不存在或未公开' }, 404)
 
-  const cases = await db
-    .select()
-    .from(testCases)
-    .where(eq(testCases.problemId, id))
-    .orderBy(asc(testCases.sortOrder))
+  // 公开接口只返回样例测试点，隐藏测试点仅返回数量，避免学生直接读取测试数据
+  const [samples, hiddenRows] = await Promise.all([
+    db
+      .select()
+      .from(testCases)
+      .where(and(eq(testCases.problemId, id), eq(testCases.isSample, true)))
+      .orderBy(asc(testCases.sortOrder)),
+    db
+      .select({ value: count() })
+      .from(testCases)
+      .where(and(eq(testCases.problemId, id), eq(testCases.isSample, false)))
+  ])
 
   // 当前用户收藏 / 错题标记状态
   const favs = await db
@@ -380,7 +387,8 @@ problemRoutes.get('/:id', async (c) => {
     code: 0,
     data: {
       ...problem,
-      testCases: cases,
+      testCases: samples,
+      hiddenCaseCount: Number(hiddenRows[0]?.value ?? 0),
       isFavorite: favKinds.has('favorite'),
       isWrong: favKinds.has('wrong')
     }

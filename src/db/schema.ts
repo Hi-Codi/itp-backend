@@ -34,9 +34,11 @@ export interface JudgeResult {
   status: string
   timeMs: number
   memoryKb: number
+  isSample?: boolean
   input?: string
   expected?: string
   actual?: string
+  detail?: string
 }
 
 // ==================== 用户与班级 ====================
@@ -75,7 +77,10 @@ export const classMembers = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' })
   },
-  (t) => [uniqueIndex('class_members_class_student_idx').on(t.classId, t.studentId)]
+  (t) => [
+    uniqueIndex('class_members_class_student_idx').on(t.classId, t.studentId),
+    index('class_members_student_idx').on(t.studentId)
+  ]
 )
 
 // ==================== 题库 ====================
@@ -118,7 +123,10 @@ export const testCases = pgTable(
     isSample: boolean('is_sample').notNull().default(false),
     sortOrder: integer('sort_order').notNull().default(0)
   },
-  (t) => [index('test_cases_problem_idx').on(t.problemId)]
+  (t) => [
+    index('test_cases_problem_idx').on(t.problemId),
+    index('test_cases_problem_sample_idx').on(t.problemId, t.isSample)
+  ]
 )
 
 export const submissions = pgTable(
@@ -151,7 +159,10 @@ export const submissions = pgTable(
   (t) => [
     index('submissions_problem_idx').on(t.problemId),
     index('submissions_user_idx').on(t.userId),
-    index('submissions_status_idx').on(t.status)
+    index('submissions_status_idx').on(t.status),
+    index('submissions_assignment_idx').on(t.assignmentId),
+    index('submissions_contest_idx').on(t.contestId),
+    index('submissions_submitted_at_idx').on(t.submittedAt)
   ]
 )
 
@@ -282,18 +293,22 @@ export const courses = pgTable('courses', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
 })
 
-export const courseLessons = pgTable('course_lessons', {
-  id: serial('id').primaryKey(),
-  courseId: integer('course_id')
-    .notNull()
-    .references(() => courses.id, { onDelete: 'cascade' }),
-  title: varchar('title', { length: 255 }).notNull(),
-  summary: text('summary').notNull().default(''),
-  content: text('content').notNull().default(''),
-  attachmentUrl: varchar('attachment_url', { length: 500 }).notNull().default(''),
-  pptUrl: varchar('ppt_url', { length: 500 }).notNull().default(''),
-  sortOrder: integer('sort_order').notNull().default(0)
-})
+export const courseLessons = pgTable(
+  'course_lessons',
+  {
+    id: serial('id').primaryKey(),
+    courseId: integer('course_id')
+      .notNull()
+      .references(() => courses.id, { onDelete: 'cascade' }),
+    title: varchar('title', { length: 255 }).notNull(),
+    summary: text('summary').notNull().default(''),
+    content: text('content').notNull().default(''),
+    attachmentUrl: varchar('attachment_url', { length: 500 }).notNull().default(''),
+    pptUrl: varchar('ppt_url', { length: 500 }).notNull().default(''),
+    sortOrder: integer('sort_order').notNull().default(0)
+  },
+  (t) => [index('course_lessons_course_idx').on(t.courseId)]
+)
 
 // 课时课后练习（关联系统题目）
 export const courseLessonProblems = pgTable(
@@ -308,7 +323,10 @@ export const courseLessonProblems = pgTable(
       .references(() => problems.id, { onDelete: 'cascade' }),
     sortOrder: integer('sort_order').notNull().default(0)
   },
-  (t) => [uniqueIndex('course_lesson_problems_lesson_problem_idx').on(t.lessonId, t.problemId)]
+  (t) => [
+    uniqueIndex('course_lesson_problems_lesson_problem_idx').on(t.lessonId, t.problemId),
+    index('course_lesson_problems_problem_idx').on(t.problemId)
+  ]
 )
 
 // 课时学习进度（学生标记已学完）
@@ -324,7 +342,10 @@ export const lessonProgress = pgTable(
       .references(() => users.id, { onDelete: 'cascade' }),
     completedAt: timestamp('completed_at', { withTimezone: true }).notNull().defaultNow()
   },
-  (t) => [uniqueIndex('lesson_progress_lesson_user_idx').on(t.lessonId, t.userId)]
+  (t) => [
+    uniqueIndex('lesson_progress_lesson_user_idx').on(t.lessonId, t.userId),
+    index('lesson_progress_user_idx').on(t.userId)
+  ]
 )
 
 export const courseEnrollments = pgTable(
@@ -353,20 +374,27 @@ export const classCourses = pgTable(
       .notNull()
       .references(() => courses.id, { onDelete: 'cascade' })
   },
-  (t) => [uniqueIndex('class_courses_class_course_idx').on(t.classId, t.courseId)]
+  (t) => [
+    uniqueIndex('class_courses_class_course_idx').on(t.classId, t.courseId),
+    index('class_courses_course_idx').on(t.courseId)
+  ]
 )
 
-export const assignments = pgTable('assignments', {
-  id: serial('id').primaryKey(),
-  title: varchar('title', { length: 255 }).notNull(),
-  description: text('description').notNull().default(''),
-  courseId: integer('course_id').references(() => courses.id, { onDelete: 'set null' }),
-  classId: integer('class_id').references(() => classes.id, { onDelete: 'set null' }),
-  teacherId: integer('teacher_id').references(() => users.id, { onDelete: 'set null' }),
-  startTime: timestamp('start_time', { withTimezone: true }).notNull(),
-  endTime: timestamp('end_time', { withTimezone: true }).notNull(),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-})
+export const assignments = pgTable(
+  'assignments',
+  {
+    id: serial('id').primaryKey(),
+    title: varchar('title', { length: 255 }).notNull(),
+    description: text('description').notNull().default(''),
+    courseId: integer('course_id').references(() => courses.id, { onDelete: 'set null' }),
+    classId: integer('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    teacherId: integer('teacher_id').references(() => users.id, { onDelete: 'set null' }),
+    startTime: timestamp('start_time', { withTimezone: true }).notNull(),
+    endTime: timestamp('end_time', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [index('assignments_window_idx').on(t.startTime, t.endTime)]
+)
 
 export const assignmentProblems = pgTable(
   'assignment_problems',
@@ -385,17 +413,21 @@ export const assignmentProblems = pgTable(
 
 // ==================== 竞赛 ====================
 
-export const contests = pgTable('contests', {
-  id: serial('id').primaryKey(),
-  title: varchar('title', { length: 255 }).notNull(),
-  description: text('description').notNull().default(''),
-  startTime: timestamp('start_time', { withTimezone: true }).notNull(),
-  endTime: timestamp('end_time', { withTimezone: true }).notNull(),
-  isPublic: boolean('is_public').notNull().default(false),
-  classId: integer('class_id').references(() => classes.id, { onDelete: 'set null' }),
-  createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
-})
+export const contests = pgTable(
+  'contests',
+  {
+    id: serial('id').primaryKey(),
+    title: varchar('title', { length: 255 }).notNull(),
+    description: text('description').notNull().default(''),
+    startTime: timestamp('start_time', { withTimezone: true }).notNull(),
+    endTime: timestamp('end_time', { withTimezone: true }).notNull(),
+    isPublic: boolean('is_public').notNull().default(false),
+    classId: integer('class_id').references(() => classes.id, { onDelete: 'set null' }),
+    createdBy: integer('created_by').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow()
+  },
+  (t) => [index('contests_window_idx').on(t.startTime, t.endTime)]
+)
 
 export const contestProblems = pgTable(
   'contest_problems',
@@ -439,7 +471,10 @@ export const contestClasses = pgTable(
       .notNull()
       .references(() => classes.id, { onDelete: 'cascade' })
   },
-  (t) => [uniqueIndex('contest_classes_contest_class_idx').on(t.contestId, t.classId)]
+  (t) => [
+    uniqueIndex('contest_classes_contest_class_idx').on(t.contestId, t.classId),
+    index('contest_classes_class_idx').on(t.classId)
+  ]
 )
 
 // 比赛分发目标：单独学生
@@ -454,7 +489,10 @@ export const contestUsers = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' })
   },
-  (t) => [uniqueIndex('contest_users_contest_user_idx').on(t.contestId, t.userId)]
+  (t) => [
+    uniqueIndex('contest_users_contest_user_idx').on(t.contestId, t.userId),
+    index('contest_users_user_idx').on(t.userId)
+  ]
 )
 
 // 作业分发目标：班级（一个作业可同时分发给多个班级）
@@ -469,7 +507,10 @@ export const assignmentClasses = pgTable(
       .notNull()
       .references(() => classes.id, { onDelete: 'cascade' })
   },
-  (t) => [uniqueIndex('assignment_classes_assignment_class_idx').on(t.assignmentId, t.classId)]
+  (t) => [
+    uniqueIndex('assignment_classes_assignment_class_idx').on(t.assignmentId, t.classId),
+    index('assignment_classes_class_idx').on(t.classId)
+  ]
 )
 
 // 作业分发目标：单独学生
@@ -484,7 +525,10 @@ export const assignmentUsers = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: 'cascade' })
   },
-  (t) => [uniqueIndex('assignment_users_assignment_user_idx').on(t.assignmentId, t.userId)]
+  (t) => [
+    uniqueIndex('assignment_users_assignment_user_idx').on(t.assignmentId, t.userId),
+    index('assignment_users_user_idx').on(t.userId)
+  ]
 )
 
 // ==================== 系统配置 ====================

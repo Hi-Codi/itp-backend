@@ -3,9 +3,10 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 
 import { db } from '../db/client.js'
-import { problems, submissions, users } from '../db/schema.js'
+import { problems, submissions, testCases, users, type JudgeResult } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
+import { redactJudgeDetail } from '../services/judgeRedaction.js'
 import {
   getLgConfig,
   isLgEnabled,
@@ -27,6 +28,39 @@ const submitSchema = z.object({
 export const submissionRoutes = new Hono<{ Variables: AuthVariables }>()
 
 submissionRoutes.use('*', authMiddleware)
+
+async function projectSubmission(
+  row: {
+    submission: typeof submissions.$inferSelect
+    problemTitle: string
+    username: string
+  },
+  canViewHidden: boolean
+) {
+  const sampleIds = canViewHidden
+    ? new Set<number>()
+    : new Set(
+        (
+          await db
+            .select({ id: testCases.id })
+            .from(testCases)
+            .where(
+              and(eq(testCases.problemId, row.submission.problemId), eq(testCases.isSample, true))
+            )
+        ).map((r) => r.id)
+      )
+
+  return {
+    ...row.submission,
+    judgeDetail: redactJudgeDetail(
+      (row.submission.judgeDetail ?? []) as JudgeResult[],
+      sampleIds,
+      canViewHidden
+    ),
+    problemTitle: row.problemTitle,
+    username: row.username
+  }
+}
 
 // 提交代码
 submissionRoutes.post('/', async (c) => {
@@ -209,11 +243,7 @@ submissionRoutes.get('/:id', async (c) => {
         if (row2) {
           return c.json({
             code: 0,
-            data: {
-              ...row2.submission,
-              problemTitle: row2.problemTitle,
-              username: row2.username
-            }
+            data: await projectSubmission(row2, role === 'admin' || role === 'teacher')
           })
         }
       }
@@ -224,11 +254,7 @@ submissionRoutes.get('/:id', async (c) => {
 
   return c.json({
     code: 0,
-    data: {
-      ...row.submission,
-      problemTitle: row.problemTitle,
-      username: row.username
-    }
+    data: await projectSubmission(row, role === 'admin' || role === 'teacher')
   })
 })
 

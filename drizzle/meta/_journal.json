@@ -85,6 +85,13 @@
       "when": 1786955261130,
       "tag": "0011_brainy_frog_thor",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797066395428,
+      "tag": "0012_boring_prowler",
+      "breakpoints": true
     }
   ]
 }
