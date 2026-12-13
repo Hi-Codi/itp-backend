@@ -12,14 +12,31 @@ import {
   or,
   type SQL
 } from 'drizzle-orm'
-import { Hono } from 'hono'
+import { HTTPException } from 'hono/http-exception'
+import { Hono, type Context } from 'hono'
 import { z } from 'zod'
 
 import { db } from '../db/client.js'
 import { favorites, notifications, problems, submissions, testCases } from '../db/schema.js'
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
+import { parseTestDataZip } from '../services/testCaseZip.js'
+import {
+  normalizeTestCases,
+  primarySample,
+  testCaseCounts,
+  type TestCaseInput
+} from '../services/testCases.js'
 import { writeAuditLog } from '../utils/audit.js'
+
+const testCaseInputSchema = z.object({
+  id: z.number().int().positive().optional(),
+  input: z.string().max(1_000_000).default(''),
+  expectedOutput: z.string().max(1_000_000).default(''),
+  isSample: z.boolean().default(false)
+})
+
+const testCaseListSchema = z.array(testCaseInputSchema).max(1000).optional()
 
 const problemSchema = z.object({
   title: z.string().min(1).max(255),
@@ -34,14 +51,40 @@ const problemSchema = z.object({
   timeLimit: z.number().int().min(1).max(30000).default(1000),
   memoryLimit: z.number().int().min(1).max(1024).default(256),
   isPublic: z.boolean().default(false),
-  lgPid: z.string().max(50).default('')
+  lgPid: z.string().max(50).default(''),
+  testCases: testCaseListSchema
+})
+
+// PATCH 不使用带默认值的 problemSchema.partial()，避免未传字段被默认值覆盖
+const problemUpdateSchema = z.object({
+  title: z.string().min(1).max(255).optional(),
+  description: z.string().optional(),
+  inputDesc: z.string().optional(),
+  outputDesc: z.string().optional(),
+  sampleInput: z.string().optional(),
+  sampleOutput: z.string().optional(),
+  hint: z.string().optional(),
+  difficulty: z.number().int().min(1).max(10).optional(),
+  tags: z.array(z.string()).optional(),
+  timeLimit: z.number().int().min(1).max(30000).optional(),
+  memoryLimit: z.number().int().min(1).max(1024).optional(),
+  isPublic: z.boolean().optional(),
+  lgPid: z.string().max(50).optional(),
+  testCases: testCaseListSchema
 })
 
 const testCaseSchema = z.object({
-  input: z.string().default(''),
-  expectedOutput: z.string().default(''),
+  input: z.string().max(1_000_000).default(''),
+  expectedOutput: z.string().max(1_000_000).default(''),
   isSample: z.boolean().default(false),
   sortOrder: z.number().int().default(0)
+})
+
+const testCaseUpdateSchema = z.object({
+  input: z.string().max(1_000_000).optional(),
+  expectedOutput: z.string().max(1_000_000).optional(),
+  isSample: z.boolean().optional(),
+  sortOrder: z.number().int().optional()
 })
 
 const reviewSchema = z.object({
@@ -51,6 +94,147 @@ const reviewSchema = z.object({
 export const problemRoutes = new Hono<{ Variables: AuthVariables }>()
 
 problemRoutes.use('*', authMiddleware)
+
+type ProblemTx = Parameters<Parameters<typeof db.transaction>[0]>[0]
+type IncomingTestCase = z.infer<typeof testCaseInputSchema>
+
+function toTestCaseInputs(cases: IncomingTestCase[]): TestCaseInput[] {
+  return cases.map((item) => ({
+    id: item.id,
+    input: item.input,
+    expectedOutput: item.expectedOutput,
+    isSample: item.isSample
+  }))
+}
+
+async function countsForProblem(problemId: number) {
+  const rows = await db
+    .select({ isSample: testCases.isSample })
+    .from(testCases)
+    .where(eq(testCases.problemId, problemId))
+  const sample = rows.filter((row) => row.isSample).length
+  return { testCaseCount: rows.length, sampleCount: sample, hiddenCount: rows.length - sample }
+}
+
+async function syncLegacySample(problemId: number): Promise<void> {
+  const rows = await db
+    .select()
+    .from(testCases)
+    .where(eq(testCases.problemId, problemId))
+    .orderBy(asc(testCases.sortOrder))
+  const primary = primarySample(rows)
+  await db
+    .update(problems)
+    .set({
+      sampleInput: primary.sampleInput,
+      sampleOutput: primary.sampleOutput,
+      updatedAt: new Date()
+    })
+    .where(eq(problems.id, problemId))
+}
+
+/** 按 id 差分同步测试点，尽量保留已有测试点 id，避免历史提交的 judgeDetail 失效 */
+async function syncTestCases(
+  tx: ProblemTx,
+  problemId: number,
+  cases: TestCaseInput[]
+): Promise<{ testCaseCount: number; sampleCount: number; hiddenCount: number }> {
+  const normalized = normalizeTestCases(cases)
+  const existing = await tx
+    .select({ id: testCases.id })
+    .from(testCases)
+    .where(eq(testCases.problemId, problemId))
+  const existingIds = new Set(existing.map((row) => row.id))
+  const keepIds = new Set<number>()
+  const seenIds = new Set<number>()
+  const newRows: {
+    problemId: number
+    input: string
+    expectedOutput: string
+    isSample: boolean
+    sortOrder: number
+  }[] = []
+
+  for (const item of normalized) {
+    if (item.id !== undefined) {
+      if (!existingIds.has(item.id)) {
+        throw new HTTPException(400, { message: `测试点 #${item.id} 不属于该题目` })
+      }
+      if (seenIds.has(item.id)) {
+        throw new HTTPException(400, { message: `测试点 #${item.id} 重复提交` })
+      }
+      seenIds.add(item.id)
+    }
+  }
+
+  for (let index = 0; index < normalized.length; index++) {
+    const item = normalized[index]!
+    if (item.id !== undefined) {
+      keepIds.add(item.id)
+      await tx
+        .update(testCases)
+        .set({
+          input: item.input,
+          expectedOutput: item.expectedOutput,
+          isSample: item.isSample,
+          sortOrder: index
+        })
+        .where(and(eq(testCases.id, item.id), eq(testCases.problemId, problemId)))
+    } else {
+      newRows.push({
+        problemId,
+        input: item.input,
+        expectedOutput: item.expectedOutput,
+        isSample: item.isSample,
+        sortOrder: index
+      })
+    }
+  }
+
+  if (newRows.length) {
+    await tx.insert(testCases).values(newRows)
+  }
+
+  const removeIds = existing.map((row) => row.id).filter((id) => !keepIds.has(id))
+  if (removeIds.length) {
+    await tx
+      .delete(testCases)
+      .where(and(eq(testCases.problemId, problemId), inArray(testCases.id, removeIds)))
+  }
+
+  const primary = primarySample(normalized)
+  await tx
+    .update(problems)
+    .set({
+      sampleInput: primary.sampleInput,
+      sampleOutput: primary.sampleOutput,
+      updatedAt: new Date()
+    })
+    .where(eq(problems.id, problemId))
+
+  const counts = testCaseCounts(normalized)
+  return {
+    testCaseCount: counts.total,
+    sampleCount: counts.sample,
+    hiddenCount: counts.hidden
+  }
+}
+
+async function assertProblemOwner(
+  c: Context<{ Variables: AuthVariables }>,
+  problemId: number
+) {
+  const [problem] = await db
+    .select()
+    .from(problems)
+    .where(and(eq(problems.id, problemId), isNull(problems.deletedAt)))
+    .limit(1)
+  if (!problem) throw new HTTPException(404, { message: '题目不存在' })
+  if (c.get('role') !== 'admin' && problem.createdBy !== c.get('userId')) {
+    throw new HTTPException(403, { message: '无权限操作该题目' })
+  }
+  return problem
+}
 
 const PUBLIC_PROBLEM_FIELDS = {
   id: problems.id,
@@ -402,30 +586,28 @@ problemRoutes.post('/', requireRole('teacher', 'admin'), async (c) => {
   if (!parsed.success) {
     return c.json({ code: 400, message: '参数不合法', detail: parsed.error.flatten() }, 400)
   }
-  const { title, description, inputDesc, outputDesc, sampleInput, sampleOutput, hint, difficulty, tags, timeLimit, memoryLimit, isPublic, lgPid } =
-    parsed.data
+  const { testCases: incoming, ...fields } = parsed.data
+  const inputs = toTestCaseInputs(incoming ?? [])
+  const primary = primarySample(inputs)
 
-  const [created] = await db
-    .insert(problems)
-    .values({
-      title,
-      description,
-      inputDesc,
-      outputDesc,
-      sampleInput,
-      sampleOutput,
-      hint,
-      difficulty,
-      tags,
-      timeLimit,
-      memoryLimit,
-      isPublic,
-      lgPid,
-      status: 'pending',
-      createdBy: c.get('userId')
-    })
-    .returning()
-  return c.json({ code: 0, data: created })
+  const created = await db.transaction(async (tx) => {
+    const [problem] = await tx
+      .insert(problems)
+      .values({
+        ...fields,
+        sampleInput: incoming ? primary.sampleInput : fields.sampleInput,
+        sampleOutput: incoming ? primary.sampleOutput : fields.sampleOutput,
+        status: 'pending',
+        createdBy: c.get('userId')
+      })
+      .returning()
+    if (!problem) throw new HTTPException(500, { message: '创建题目失败' })
+    if (inputs.length) await syncTestCases(tx, problem.id, inputs)
+    return problem
+  })
+
+  const counts = await countsForProblem(created.id)
+  return c.json({ code: 0, data: { ...created, ...counts } })
 })
 
 // ---- 教师端：批量导入题目（JSON 数组）----
@@ -443,25 +625,31 @@ problemRoutes.post('/import', requireRole('teacher', 'admin'), async (c) => {
       errors.push({ index: i + 1, message: '字段不合法（需 title、difficulty 为 1~10 数字等）' })
       continue
     }
-    const { title, description, inputDesc, outputDesc, sampleInput, sampleOutput, hint, difficulty, tags, timeLimit, memoryLimit, isPublic } =
-      parsed.data
-    await db.insert(problems).values({
-      title,
-      description,
-      inputDesc,
-      outputDesc,
-      sampleInput,
-      sampleOutput,
-      hint,
-      difficulty,
-      tags,
-      timeLimit,
-      memoryLimit,
-      isPublic,
-      status: 'pending',
-      createdBy: c.get('userId')
-    })
-    success++
+    try {
+      const { testCases: incoming, ...fields } = parsed.data
+      const inputs = toTestCaseInputs(incoming ?? [])
+      const primary = primarySample(inputs)
+      await db.transaction(async (tx) => {
+        const [problem] = await tx
+          .insert(problems)
+          .values({
+            ...fields,
+            sampleInput: incoming ? primary.sampleInput : fields.sampleInput,
+            sampleOutput: incoming ? primary.sampleOutput : fields.sampleOutput,
+            status: 'pending',
+            createdBy: c.get('userId')
+          })
+          .returning()
+        if (!problem) throw new Error('创建题目失败')
+        if (inputs.length) await syncTestCases(tx, problem.id, inputs)
+      })
+      success++
+    } catch (error) {
+      errors.push({
+        index: i + 1,
+        message: error instanceof Error ? error.message : '导入失败'
+      })
+    }
   }
   const ip = c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? ''
   void writeAuditLog(
@@ -480,24 +668,29 @@ problemRoutes.patch('/:id', requireRole('teacher', 'admin'), async (c) => {
   if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
 
   const body = await c.req.json().catch(() => null)
-  const parsed = problemSchema.partial().safeParse(body)
+  const parsed = problemUpdateSchema.safeParse(body)
   if (!parsed.success) {
     return c.json({ code: 400, message: '参数不合法', detail: parsed.error.flatten() }, 400)
   }
 
-  const [existing] = await db.select().from(problems).where(eq(problems.id, id)).limit(1)
-  if (!existing) return c.json({ code: 404, message: '题目不存在' }, 404)
-  if (c.get('role') !== 'admin' && existing.createdBy !== c.get('userId')) {
-    return c.json({ code: 403, message: '无权限操作该题目' }, 403)
-  }
+  await assertProblemOwner(c, id)
+  const { testCases: incoming, ...fields } = parsed.data
 
-  const updateData: Record<string, unknown> = { ...parsed.data, updatedAt: new Date() }
-  const [updated] = await db
-    .update(problems)
-    .set(updateData)
-    .where(eq(problems.id, id))
-    .returning()
-  return c.json({ code: 0, data: updated })
+  const updated = await db.transaction(async (tx) => {
+    const [problem] = await tx
+      .update(problems)
+      .set({ ...fields, updatedAt: new Date() })
+      .where(eq(problems.id, id))
+      .returning()
+    if (!problem) throw new HTTPException(404, { message: '题目不存在' })
+    if (incoming !== undefined) {
+      await syncTestCases(tx, id, toTestCaseInputs(incoming))
+    }
+    return problem
+  })
+
+  const counts = await countsForProblem(id)
+  return c.json({ code: 0, data: { ...updated, ...counts } })
 })
 
 // ---- 教师端：删除题目 ----
@@ -524,12 +717,7 @@ problemRoutes.delete('/:id', requireRole('teacher', 'admin'), async (c) => {
 problemRoutes.post('/:id/clone', requireRole('teacher', 'admin'), async (c) => {
   const id = Number(c.req.param('id'))
   if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
-  const [source] = await db
-    .select()
-    .from(problems)
-    .where(and(eq(problems.id, id), isNull(problems.deletedAt)))
-    .limit(1)
-  if (!source) return c.json({ code: 404, message: '题目不存在' }, 404)
+  const source = await assertProblemOwner(c, id)
   const [created] = await db
     .insert(problems)
     .values({
@@ -570,6 +758,8 @@ problemRoutes.post('/:id/clone', requireRole('teacher', 'admin'), async (c) => {
 // ---- 教师端：查看题目的测试数据 ----
 problemRoutes.get('/:id/test-cases', requireRole('teacher', 'admin'), async (c) => {
   const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  await assertProblemOwner(c, id)
   const list = await db
     .select()
     .from(testCases)
@@ -582,6 +772,7 @@ problemRoutes.get('/:id/test-cases', requireRole('teacher', 'admin'), async (c) 
 problemRoutes.post('/:id/test-cases', requireRole('teacher', 'admin'), async (c) => {
   const id = Number(c.req.param('id'))
   if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  await assertProblemOwner(c, id)
   const body = await c.req.json().catch(() => null)
   const parsed = testCaseSchema.safeParse(body)
   if (!parsed.success) {
@@ -591,14 +782,153 @@ problemRoutes.post('/:id/test-cases', requireRole('teacher', 'admin'), async (c)
     .insert(testCases)
     .values({ problemId: id, ...parsed.data })
     .returning()
+  await syncLegacySample(id)
   return c.json({ code: 0, data: created })
+})
+
+// ---- 教师端：ZIP 导入测试数据（预览/确认）----
+problemRoutes.post('/:id/test-cases/import', requireRole('teacher', 'admin'), async (c) => {
+  const id = Number(c.req.param('id'))
+  if (!Number.isInteger(id)) return c.json({ code: 400, message: '参数不合法' }, 400)
+  await assertProblemOwner(c, id)
+
+  const body = await c.req.parseBody()
+  const file = body['file']
+  if (!(file instanceof File)) {
+    return c.json({ code: 400, message: '请选择要导入的 ZIP 文件' }, 400)
+  }
+  if (!file.name.toLowerCase().endsWith('.zip')) {
+    return c.json({ code: 400, message: '只支持 .zip 文件' }, 400)
+  }
+  if (file.size > 50 * 1024 * 1024) {
+    return c.json({ code: 400, message: 'ZIP 文件不能超过 50MB' }, 400)
+  }
+
+  const mode = String(body['mode'] ?? 'replace-hidden')
+  if (!['replace-hidden', 'append-hidden', 'replace-all'].includes(mode)) {
+    return c.json({ code: 400, message: '不支持的导入模式' }, 400)
+  }
+  const rawSampleCount = Number(body['sampleCount'] ?? 0)
+  const sampleCount = Number.isFinite(rawSampleCount)
+    ? Math.max(0, Math.floor(rawSampleCount))
+    : 0
+  const dryRun = String(body['dryRun'] ?? '1') === '1'
+
+  const buffer = Buffer.from(await file.arrayBuffer())
+  const parsed = parseTestDataZip(buffer)
+  const effectiveSampleCount =
+    mode === 'replace-all' ? Math.min(sampleCount, parsed.pairs.length) : 0
+  const previewPairs = parsed.pairs.map((pair) => ({
+    no: pair.no,
+    inputBytes: pair.inputBytes,
+    outputBytes: pair.outputBytes,
+    inputPreview: pair.input.slice(0, 200),
+    outputPreview: pair.expectedOutput.slice(0, 200)
+  }))
+
+  if (dryRun) {
+    return c.json({
+      code: 0,
+      data: {
+        dryRun: true,
+        mode,
+        total: parsed.pairs.length,
+        sampleCount: effectiveSampleCount,
+        hiddenCount: parsed.pairs.length - effectiveSampleCount,
+        pairs: previewPairs,
+        warnings: parsed.warnings,
+        errors: parsed.errors
+      }
+    })
+  }
+
+  if (parsed.errors.length) {
+    return c.json(
+      {
+        code: 400,
+        message: 'ZIP 解析失败',
+        data: { errors: parsed.errors, warnings: parsed.warnings }
+      },
+      400
+    )
+  }
+  if (!parsed.pairs.length) {
+    return c.json({ code: 400, message: 'ZIP 中没有可导入的测试点' }, 400)
+  }
+
+  const result = await db.transaction(async (tx) => {
+    const existing = await tx
+      .select()
+      .from(testCases)
+      .where(eq(testCases.problemId, id))
+      .orderBy(asc(testCases.sortOrder))
+
+    const imported: TestCaseInput[] = parsed.pairs.map((pair, index) => ({
+      input: pair.input,
+      expectedOutput: pair.expectedOutput,
+      isSample: mode === 'replace-all' && index < effectiveSampleCount
+    }))
+
+    let next: TestCaseInput[]
+    if (mode === 'replace-all') {
+      next = imported
+    } else if (mode === 'replace-hidden') {
+      next = [
+        ...existing
+          .filter((item) => item.isSample)
+          .map((item) => ({
+            id: item.id,
+            input: item.input,
+            expectedOutput: item.expectedOutput,
+            isSample: true
+          })),
+        ...imported.map((item) => ({ ...item, isSample: false }))
+      ]
+    } else {
+      next = [
+        ...existing.map((item) => ({
+          id: item.id,
+          input: item.input,
+          expectedOutput: item.expectedOutput,
+          isSample: item.isSample
+        })),
+        ...imported.map((item) => ({ ...item, isSample: false }))
+      ]
+    }
+
+    return syncTestCases(tx, id, next)
+  })
+
+  const ip = c.req.header('x-forwarded-for') ?? c.req.header('x-real-ip') ?? ''
+  void writeAuditLog(
+    c.get('userId'),
+    c.get('username'),
+    'problem_testcase_import',
+    `题目 #${id} 导入 ${parsed.pairs.length} 组测试点（${mode}）`,
+    ip
+  )
+
+  return c.json({
+    code: 0,
+    data: {
+      dryRun: false,
+      mode,
+      imported: parsed.pairs.length,
+      problemId: id,
+      ...result
+    }
+  })
 })
 
 // ---- 教师端：更新测试数据 ----
 problemRoutes.patch('/test-cases/:tcId', requireRole('teacher', 'admin'), async (c) => {
   const tcId = Number(c.req.param('tcId'))
+  const [testCase] = await db.select().from(testCases).where(eq(testCases.id, tcId)).limit(1)
+  if (!testCase) return c.json({ code: 404, message: '测试数据不存在' }, 404)
+  await assertProblemOwner(c, testCase.problemId)
+
   const body = await c.req.json().catch(() => null)
-  const parsed = testCaseSchema.partial().safeParse(body)
+  const parsed = testCaseUpdateSchema.safeParse(body)
   if (!parsed.success) {
     return c.json({ code: 400, message: '参数不合法', detail: parsed.error.flatten() }, 400)
   }
@@ -607,18 +937,21 @@ problemRoutes.patch('/test-cases/:tcId', requireRole('teacher', 'admin'), async 
     .set(parsed.data)
     .where(eq(testCases.id, tcId))
     .returning()
-  if (!updated) return c.json({ code: 404, message: '测试数据不存在' }, 404)
+  await syncLegacySample(testCase.problemId)
   return c.json({ code: 0, data: updated })
 })
 
 // ---- 教师端：删除测试数据 ----
 problemRoutes.delete('/test-cases/:tcId', requireRole('teacher', 'admin'), async (c) => {
   const tcId = Number(c.req.param('tcId'))
+  const [testCase] = await db.select().from(testCases).where(eq(testCases.id, tcId)).limit(1)
+  if (!testCase) return c.json({ code: 404, message: '测试数据不存在' }, 404)
+  await assertProblemOwner(c, testCase.problemId)
   const [deleted] = await db
     .delete(testCases)
     .where(eq(testCases.id, tcId))
     .returning({ id: testCases.id })
-  if (!deleted) return c.json({ code: 404, message: '测试数据不存在' }, 404)
+  await syncLegacySample(testCase.problemId)
   return c.json({ code: 0, data: deleted })
 })
 
@@ -652,6 +985,7 @@ problemRoutes.post('/:id/review', requireRole('admin'), async (c) => {
 // ---- 教师端：提交审核（draft -> pending）----
 problemRoutes.post('/:id/submit-review', requireRole('teacher', 'admin'), async (c) => {
   const id = Number(c.req.param('id'))
+  await assertProblemOwner(c, id)
   const [updated] = await db
     .update(problems)
     .set({ status: 'pending', updatedAt: new Date() })

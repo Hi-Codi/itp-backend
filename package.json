@@ -14,11 +14,14 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:seed": "tsx src/db/seed.ts",
-    "db:studio": "drizzle-kit studio"
+    "db:studio": "drizzle-kit studio",
+    "backfill:samples": "tsx scripts/backfill-problem-samples.ts",
+    "verify:testcases": "tsx scripts/verify-testcases-e2e.ts"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.1",
     "@inquirer/prompts": "^9.0.0",
+    "adm-zip": "^0.6.1",
     "bcryptjs": "^3.0.3",
     "commander": "^15.1.0",
     "dotenv": "^17.4.2",
@@ -28,6 +31,7 @@
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@types/adm-zip": "^0.6.0",
     "@types/bcryptjs": "^3.0.0",
     "@types/node": "^26.1.1",
     "@types/pg": "^8.21.0",

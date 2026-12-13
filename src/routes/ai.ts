@@ -17,6 +17,7 @@ import {
 import { authMiddleware, type AuthVariables } from '../middleware/auth.js'
 import { requireRole } from '../middleware/role.js'
 import { AiError, AI_PROMPTS, callChat, getAiConfig, type AiConfig } from '../services/ai.js'
+import { formatSampleCases, getSampleCases } from '../services/problemSamples.js'
 import { writeAuditLog } from '../utils/audit.js'
 
 export const aiRoutes = new Hono<{ Variables: AuthVariables }>()
@@ -145,8 +146,10 @@ aiRoutes.post('/explain', async (c) => {
   if (!Number.isInteger(problemId)) return c.json({ code: 400, message: '参数不合法' }, 400)
   const p = await problemContext(problemId)
   const submissionId = Number(body?.submissionId)
+  const samples = await getSampleCases(p.id)
+  const sampleText = formatSampleCases(samples, p.sampleInput, p.sampleOutput)
 
-  let userContent = `【题目】#${p.id} ${p.title}\n难度：${p.difficulty}\n\n题目描述：${p.description}\n\n输入格式：${p.inputDesc}\n\n输出格式：${p.outputDesc}\n\n样例输入：\n${p.sampleInput}\n\n样例输出：\n${p.sampleOutput}`
+  let userContent = `【题目】#${p.id} ${p.title}\n难度：${p.difficulty}\n\n题目描述：${p.description}\n\n输入格式：${p.inputDesc}\n\n输出格式：${p.outputDesc}\n\n${sampleText}`
 
   if (Number.isInteger(submissionId)) {
     const [sub] = await db
@@ -211,7 +214,9 @@ aiRoutes.post('/chat', async (c) => {
   const problemId = Number(body?.problemId)
   if (Number.isInteger(problemId)) {
     const p = await problemContext(problemId)
-    context = `【当前题目】#${p.id} ${p.title}（难度 ${p.difficulty}）\n题目描述：${p.description}\n输入格式：${p.inputDesc}\n输出格式：${p.outputDesc}\n样例输入：\n${p.sampleInput}\n样例输出：\n${p.sampleOutput}\n\n`
+    const samples = await getSampleCases(p.id)
+    const sampleText = formatSampleCases(samples, p.sampleInput, p.sampleOutput)
+    context = `【当前题目】#${p.id} ${p.title}（难度 ${p.difficulty}）\n题目描述：${p.description}\n输入格式：${p.inputDesc}\n输出格式：${p.outputDesc}\n${sampleText}\n\n`
   }
   const userContent = `${context}【学生提问】${question}`
   return runAi(c, 'chat', () =>
@@ -449,7 +454,12 @@ aiRoutes.post('/audit-assist', requireRole('admin'), async (c) => {
   const p = await problemContext(problemId)
   const cases = await db.select().from(testCases).where(eq(testCases.problemId, problemId))
   const sampleCount = cases.filter((tc) => tc.isSample).length
-  const userContent = `【标题】${p.title}\n【标注难度】${p.difficulty}/10\n【题目描述】${p.description}\n【输入格式】${p.inputDesc}\n【输出格式】${p.outputDesc}\n【样例输入】\n${p.sampleInput}\n【样例输出】\n${p.sampleOutput}\n【测试数据】共 ${cases.length} 组（其中样例 ${sampleCount} 组）`
+  const sampleText = formatSampleCases(
+    cases.filter((tc) => tc.isSample),
+    p.sampleInput,
+    p.sampleOutput
+  )
+  const userContent = `【标题】${p.title}\n【标注难度】${p.difficulty}/10\n【题目描述】${p.description}\n【输入格式】${p.inputDesc}\n【输出格式】${p.outputDesc}\n${sampleText}\n【测试数据】共 ${cases.length} 组（其中样例 ${sampleCount} 组）`
   return runAi(c, 'audit_assist', () =>
     callChat([
       { role: 'system', content: AI_PROMPTS.auditAssist },
@@ -466,7 +476,9 @@ aiRoutes.post('/tag-suggest', requireRole('teacher', 'admin'), async (c) => {
   const p = await problemContext(problemId)
   const tags = await db.select({ name: problemTags.name }).from(problemTags).orderBy(asc(problemTags.id))
   const tagList = tags.map((t) => t.name)
-  const userContent = `【标题】${p.title}\n【难度】${p.difficulty}/10\n【题目描述】${p.description}\n【输入格式】${p.inputDesc}\n【输出格式】${p.outputDesc}\n【样例】\n${p.sampleInput} → ${p.sampleOutput}\n\n【系统现有预定义标签】${tagList.join('、') || '（暂无）'}`
+  const samples = await getSampleCases(p.id)
+  const sampleText = formatSampleCases(samples, p.sampleInput, p.sampleOutput)
+  const userContent = `【标题】${p.title}\n【难度】${p.difficulty}/10\n【题目描述】${p.description}\n【输入格式】${p.inputDesc}\n【输出格式】${p.outputDesc}\n【样例】\n${sampleText}\n\n【系统现有预定义标签】${tagList.join('、') || '（暂无）'}`
   return runAi(
     c,
     'tag_suggest',
