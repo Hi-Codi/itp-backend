@@ -9,12 +9,15 @@ import { requireRole } from '../middleware/role.js'
 import { writeAuditLog } from '../utils/audit.js'
 import { hashPassword } from '../utils/password.js'
 
+const optionalEmailSchema = z.union([z.string().trim().email(), z.literal('')]).optional()
+
 const createUserSchema = z.object({
-  username: z.string().min(3).max(50),
+  username: z.string().trim().min(3).max(50),
   password: z.string().min(6).max(100),
   role: z.enum(['student', 'teacher', 'admin']),
-  name: z.string().max(100).optional(),
-  email: z.string().email().optional()
+  name: z.string().trim().max(100).optional(),
+  // 管理端表单默认提交空字符串，空邮箱应视为「未填写」而不是非法参数
+  email: optionalEmailSchema
 })
 
 const importUsersSchema = z.object({
@@ -30,8 +33,8 @@ const importUsersSchema = z.object({
 })
 
 const updateUserSchema = z.object({
-  name: z.string().max(100).optional(),
-  email: z.string().email().optional(),
+  name: z.string().trim().max(100).optional(),
+  email: optionalEmailSchema,
   role: z.enum(['student', 'teacher', 'admin']).optional(),
   password: z.string().min(6).max(100).optional(),
   classId: z.number().int().positive().nullable().optional()
