@@ -16,7 +16,7 @@ COPY --from=build /app/dist ./dist
 COPY --from=build /app/drizzle ./drizzle
 COPY --from=build /app/drizzle.config.ts ./
 COPY --from=build /app/tsconfig.json ./
-RUN mkdir -p /app/uploads
+RUN apk add --no-cache postgresql-client tzdata && mkdir -p /app/uploads /app/backups
 EXPOSE 3000
 # 启动前先执行数据库迁移，再启动服务
 CMD ["sh", "-c", "pnpm db:migrate && node dist/index.js"]

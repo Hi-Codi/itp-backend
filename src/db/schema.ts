@@ -154,6 +154,8 @@ export const submissions = pgTable(
     judgeDetail: jsonb('judge_detail').$type<JudgeResult[]>().default([]),
     judgeSource: varchar('judge_source', { length: 20 }).notNull().default('local'),
     lgRequestId: varchar('lg_request_id', { length: 100 }).notNull().default(''),
+    judgingStartedAt: timestamp('judging_started_at', { withTimezone: true }),
+    judgeAttempts: integer('judge_attempts').notNull().default(0),
     submittedAt: timestamp('submitted_at', { withTimezone: true }).notNull().defaultNow()
   },
   (t) => [
@@ -162,7 +164,8 @@ export const submissions = pgTable(
     index('submissions_status_idx').on(t.status),
     index('submissions_assignment_idx').on(t.assignmentId),
     index('submissions_contest_idx').on(t.contestId),
-    index('submissions_submitted_at_idx').on(t.submittedAt)
+    index('submissions_submitted_at_idx').on(t.submittedAt),
+    index('submissions_judging_idx').on(t.status, t.judgingStartedAt)
   ]
 )
 

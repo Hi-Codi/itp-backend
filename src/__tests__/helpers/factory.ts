@@ -6,6 +6,7 @@ import {
   assignments,
   classMembers,
   classes,
+  courses,
   problems,
   submissions,
   testCases,
@@ -47,6 +48,18 @@ export async function createClass(input: { name: string; teacherId?: number | nu
 export async function addClassMember(classId: number, studentId: number) {
   await db.insert(classMembers).values({ classId, studentId })
   await db.update(users).set({ classId }).where(eq(users.id, studentId))
+}
+
+export async function createCourse(input: { title?: string; teacherId?: number }) {
+  const [course] = await db
+    .insert(courses)
+    .values({
+      title: input.title ?? 'CLI 测试课程',
+      description: '测试课程',
+      teacherId: input.teacherId ?? null
+    })
+    .returning()
+  return course
 }
 
 export async function createProblem(input: {

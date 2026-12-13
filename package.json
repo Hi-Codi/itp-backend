@@ -5,6 +5,8 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
+    "cli": "tsx src/cli/index.ts",
+    "cli:prod": "node dist/cli/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -16,7 +18,9 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.1",
+    "@inquirer/prompts": "^9.0.0",
     "bcryptjs": "^3.0.3",
+    "commander": "^15.1.0",
     "dotenv": "^17.4.2",
     "drizzle-orm": "^0.45.2",
     "hono": "^4.13.2",

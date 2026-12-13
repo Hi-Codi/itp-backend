@@ -618,23 +618,13 @@ statsRoutes.get('/classes/compare', requireRole('teacher', 'admin'), async (c) =
   return c.json({ code: 0, data: result })
 })
 
-// 管理端：一键备份关键数据
-statsRoutes.get('/backup', requireRole('admin'), async (c) => {
-  const [usersAll, problemsAll, subsAll] = await Promise.all([
-    db.select().from(users).orderBy(asc(users.id)),
-    db.select().from(problems).orderBy(asc(problems.id)),
-    db.select().from(submissions).orderBy(asc(submissions.id))
-  ])
-  return c.json({
-    code: 0,
-    data: {
-      users: usersAll,
-      problems: problemsAll,
-      submissions: subsAll,
-      exportedAt: new Date().toISOString()
-    }
-  })
-})
+// 管理端：旧版明文备份接口已废弃，避免把密码哈希等敏感数据直接下发浏览器
+statsRoutes.get('/backup', requireRole('admin'), (c) =>
+  c.json(
+    { code: 410, message: '该接口已废弃，请使用 hicodi backup 或管理端「立即备份」生成全库加密备份' },
+    410
+  )
+)
 
 // 管理端：备份列表
 statsRoutes.get('/backups', requireRole('admin'), async (c) => {
@@ -644,8 +634,12 @@ statsRoutes.get('/backups', requireRole('admin'), async (c) => {
 
 // 管理端：手动触发落盘备份
 statsRoutes.post('/backup/run', requireRole('admin'), async (c) => {
-  const result = await exportBackup()
-  return c.json({ code: 0, data: result })
+  try {
+    const result = await exportBackup()
+    return c.json({ code: 0, data: result })
+  } catch (error) {
+    return c.json({ code: 500, message: (error as Error).message }, 500)
+  }
 })
 
 // 管理端：导出全部用户（数据备份）
