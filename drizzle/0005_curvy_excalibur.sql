@@ -1,0 +1,1 @@
+ALTER TABLE "course_lessons" ADD COLUMN "ppt_url" varchar(500) DEFAULT '' NOT NULL;
